@@ -37,19 +37,19 @@ class FirebaseRulesAuditor(BaseScannerPlugin):
         self.rules_patterns = [
             {
                 "name": "firebase_allow_all_read",
-                "pattern": r'allow\s+([^:]*read[^:]*)\s*:\s*if\s*(?:true|\(\s*true\s*\)|\d+\s*==\s*\d+|\(\s*\d+\s*==\s*\d+\s*\))\s*;?',
+                "pattern": r'allow\s+([^:;{}]*read[^:;{}]*)\s*:\s*if\s*(?:true|\(\s*true\s*\)|\d+\s*==\s*\d+|\(\s*\d+\s*==\s*\d+\s*\))\s*;?',
                 "severity": "CRITICAL",
                 "suggestion": "Rule permits anyone to read all data. Restrict access based on authentication."
             },
             {
                 "name": "firebase_allow_all_write",
-                "pattern": r'allow\s+([^:]*write[^:]*)\s*:\s*if\s*(?:true|\(\s*true\s*\)|\d+\s*==\s*\d+|\(\s*\d+\s*==\s*\d+\s*\))\s*;?',
+                "pattern": r'allow\s+([^:;{}]*write[^:;{}]*)\s*:\s*if\s*(?:true|\(\s*true\s*\)|\d+\s*==\s*\d+|\(\s*\d+\s*==\s*\d+\s*\))\s*;?',
                 "severity": "CRITICAL",
                 "suggestion": "Rule permits anyone to write/delete data. Restrict access strictly with auth checks."
             },
             {
                 "name": "firebase_missing_auth_check",
-                "pattern": r'allow\s+(read|write|create|update|delete).*?[^!]=\s*null', # Simplified check
+                "pattern": r'allow\s+(?:read|write|create|update|delete)[^;{}]*\b(?:request\.)?auth\s*==\s*null\b',
                 "severity": "HIGH",
                 "suggestion": "Ensure rules contain proper request.auth != null checks for non-public data."
             },
@@ -61,25 +61,126 @@ class FirebaseRulesAuditor(BaseScannerPlugin):
             }
         ]
 
+    @staticmethod
+    def _strip_rules_comments(content: str) -> str:
+        """Blank out // line comments and /* */ block comments outside quotes, preserving newlines."""
+        out: List[str] = []
+        i = 0
+        n = len(content)
+        in_single = False
+        in_double = False
+        while i < n:
+            ch = content[i]
+            if (in_single or in_double) and ch == "\\" and i + 1 < n:
+                out.append(content[i:i + 2])
+                i += 2
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+                out.append(ch)
+                i += 1
+            elif ch == '"' and not in_single:
+                in_double = not in_double
+                out.append(ch)
+                i += 1
+            elif not in_single and not in_double and content.startswith("//", i):
+                while i < n and content[i] != "\n":
+                    out.append(" ")
+                    i += 1
+            elif not in_single and not in_double and content.startswith("/*", i):
+                out.append("  ")
+                i += 2
+                while i < n and not content.startswith("*/", i):
+                    out.append("\n" if content[i] == "\n" else " ")
+                    i += 1
+                if i < n:
+                    out.append("  ")
+                    i += 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+
     def scan_file(self, file_path, content):
         findings = []
-        is_rules = file_path.endswith('.rules') or 'database.rules.json' in file_path
+        path_lower = file_path.replace('\\', '/').lower()
+        is_rules = path_lower.endswith('.rules') or 'database.rules.json' in path_lower
         if not is_rules:
             return []
-            
-        for p in self.rules_patterns:
-            # Use DOTALL to match across multiple lines and finditer
-            for match in re.finditer(p['pattern'], content, re.IGNORECASE | re.DOTALL):
+
+        if 'database.rules.json' in path_lower:
+            rtdb_p = self.rules_patterns[3]
+            for match in re.finditer(rtdb_p['pattern'], content, re.IGNORECASE):
                 start_offset = match.start()
                 line_idx = content.count('\n', 0, start_offset)
                 context_preview = content[max(0, start_offset - 20):min(len(content), match.end() + 20)].replace('\n', ' ')
-                
                 findings.append({
                     "file": file_path,
                     "line": line_idx + 1,
-                    "name": p['name'],
-                    "severity": p['severity'],
-                    "suggestion": p['suggestion'],
+                    "name": rtdb_p['name'],
+                    "severity": rtdb_p['severity'],
+                    "suggestion": rtdb_p['suggestion'],
                     "context": context_preview.strip()
                 })
+            return findings
+
+        cleaned = self._strip_rules_comments(content)
+        allow_all_re = re.compile(
+            r'^\s*allow\s+([^:]+?)\s*:\s*if\s*(?:true|\(\s*true\s*\)|\d+\s*==\s*\d+|\(\s*\d+\s*==\s*\d+\s*\))\s*$',
+            re.IGNORECASE,
+        )
+        allow_op_re = re.compile(r'\ballow\s+(?:read|write|create|update|delete)\b', re.IGNORECASE)
+        auth_null_re = re.compile(r'(?<![.\w])(?:request\.)?auth\s*==\s*null\b', re.IGNORECASE)
+
+        read_meta = self.rules_patterns[0]
+        write_meta = self.rules_patterns[1]
+        missing_auth_meta = self.rules_patterns[2]
+
+        # Statement-scoped linear scan: split by ';', '{', '}' so rules never cross boundaries and O(N) is guaranteed
+        for stmt_match in re.finditer(r'[^;{}]+', cleaned):
+            stmt_text = stmt_match.group(0)
+            stmt_start = stmt_match.start()
+
+            m_all = allow_all_re.match(stmt_text)
+            if m_all:
+                ops = m_all.group(1)
+                start_offset = stmt_start + len(stmt_text) - len(stmt_text.lstrip())
+                line_idx = content.count('\n', 0, start_offset)
+                context_preview = content[max(0, start_offset - 20):min(len(content), stmt_start + m_all.end() + 20)].replace('\n', ' ')
+                if re.search(r'\bread\b', ops, re.IGNORECASE):
+                    findings.append({
+                        "file": file_path,
+                        "line": line_idx + 1,
+                        "name": read_meta['name'],
+                        "severity": read_meta['severity'],
+                        "suggestion": read_meta['suggestion'],
+                        "context": context_preview.strip()
+                    })
+                if re.search(r'\bwrite\b', ops, re.IGNORECASE):
+                    findings.append({
+                        "file": file_path,
+                        "line": line_idx + 1,
+                        "name": write_meta['name'],
+                        "severity": write_meta['severity'],
+                        "suggestion": write_meta['suggestion'],
+                        "context": context_preview.strip()
+                    })
+
+            m_allow = allow_op_re.search(stmt_text)
+            if m_allow:
+                m_null = auth_null_re.search(stmt_text, m_allow.end())
+                if m_null:
+                    start_offset = stmt_start + m_allow.start()
+                    line_idx = content.count('\n', 0, start_offset)
+                    match_end = stmt_start + m_null.end()
+                    context_preview = content[max(0, start_offset - 20):min(len(content), match_end + 20)].replace('\n', ' ')
+                    findings.append({
+                        "file": file_path,
+                        "line": line_idx + 1,
+                        "name": missing_auth_meta['name'],
+                        "severity": missing_auth_meta['severity'],
+                        "suggestion": missing_auth_meta['suggestion'],
+                        "context": context_preview.strip()
+                    })
+
         return findings

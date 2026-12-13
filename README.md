@@ -4,10 +4,10 @@
 
 **The ultra-fast, zero-dependency safety net for AI-assisted coding. Because AI agents are like toddlers with leaf blowers—highly productive, but prone to blowing your lawn furniture into the pool.**
 
-[![Version](https://img.shields.io/badge/version-1.3.3-blue.svg?style=flat-square)](https://github.com/KbWen/security-tools)
+[![Version](https://img.shields.io/badge/version-1.3.4-blue.svg?style=flat-square)](https://github.com/KbWen/security-tools)
 [![Python](https://img.shields.io/badge/python-3.9+-yellow.svg?style=flat-square)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
-[![Tests Status](https://img.shields.io/badge/tests-516%20passed-brightgreen.svg?style=flat-square)](LICENSE)
+[![Tests Status](https://img.shields.io/badge/tests-623%20passed-brightgreen.svg?style=flat-square)](LICENSE)
 
 *Spot high-risk vulnerabilities, rogue agent prompts, and "ghost" security threats before your AI-generated code ships to production.*
 
@@ -42,6 +42,11 @@ By embedding zero-dependency, AST-powered safety checks right in your developer 
 ---
 
 ## ✨ Key Features & Highlights
+
+### ⚡ v1.3.4: Wave 2 Parser Hardening, O(N) Regex Rewrite & Multimodal/Exfiltration Precision
+*   **SilentInstaller Hardening (E11-F1):** Replaced whole-file `input(`/`confirm(` HITL bypass with 10-line proximity scoping, fixed `--user`/`--no-deps`/`--save-dev` long-flag false positives via standalone single-dash matching, replaced hardcoded action slice offsets with exact regex span slicing (`poetry add`, `uv add`, `npm install`), and added cycle + depth (`MAX_RESOLVE_DEPTH = 32`) protection in `PackageInstallVisitor._resolve_command`.
+*   **Linear O(N) Cross-Rule Scanner Rewrites (E11-F2):** Eliminated `re.DOTALL` cross-file/quadratic regexes across `CIAuditor` (linear YAML block parsing for `permissions:`/`on:`), `IaCScanner` (`---` multi-document K8s `kind: Secret` scoping), `FirebaseRulesAuditor` (statement-scoped `request.auth == null` eliminating `!= null && deletedAt == null` false positives), and `DockerRiskChecker` (logical `\`-continuation `ENV` instruction parsing).
+*   **Multimodal SVG & DataExfiltration Precision (E11-F4):** Added `child.tail` and mid-word `<tspan>` split scanning in `MultimodalPolyglotScanner`, upgraded `<!ENTITY`/malformed SVG fallback to an amortized O(N) inherited-visibility tag stack (`tag_counts` guarded against unmatched-close DoS), scoped bare `"metadata"` SSRF matching to URL hosts + added AWS ECS `169.254.170.2`, eliminated prose string-literal false positives (`"password"`, `"token"`, `"metadata"`) in `DataExfiltrationDetector`, and fixed camelCase JS `fs.writeFileSync`/`fs.writeFile` text-fallback detection.
 
 ### 🔒 v1.3.3: Zero-Leak Secret Stripping, Report XSS/SARIF Hardening & Core Isolation
 *   **Zero Plaintext Secret Leakage:** Stripped internal `_raw_value` fields across `Scanner._post_process`, `JsonReporter`, `baseline create`, and `results_cache.json`, masked `PrivilegeAuditor` GPA-06 CLI key arguments, and hardened AST/cache-hit context redaction so raw credentials never leak into reports, baselines, or disk caches.
@@ -165,7 +170,7 @@ GhostCheck provides dedicated commands to check specific risk vectors:
 ### 📦 Option A: Install from GitHub (Standard)
 Recommended for most users to get the latest stable release:
 ```bash
-pip install git+https://github.com/KbWen/security-tools.git@v1.3.3
+pip install git+https://github.com/KbWen/security-tools.git@v1.3.4
 ```
 
 ### 🔨 Option B: Install from Source
@@ -228,7 +233,7 @@ ghostcheck scan . -q
 
 ## 🧪 Running Tests & Verification
 
-Verify that your installation is complete and all core scanners are functioning correctly by running the suite of 516 unit and integration tests.
+Verify that your installation is complete and all core scanners are functioning correctly by running the suite of 623 unit and integration tests.
 
 ### Using Pytest
 With your virtual environment active, execute `pytest`:
@@ -243,7 +248,7 @@ make test
 
 Expected output should show all tests passing:
 ```text
-============================= 516 passed in 32.16s =============================
+============================= 623 passed in 38.42s =============================
 ```
 
 ---

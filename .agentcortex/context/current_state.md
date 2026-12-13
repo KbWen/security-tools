@@ -32,6 +32,7 @@
   - `[v1-3-0-purple-shield-guardrails] docs/specs/v1-3-0-purple-shield-guardrails.md [Frozen] [Updated: 2026-10-30]`
   - `[v1-3-1-audit-remediation] docs/specs/v1-3-1-audit-remediation.md [Frozen] [Updated: 2026-11-10]`
   - `[v1-3-3-security-remediation] docs/specs/v1-3-3-security-and-audit-remediation.md [Frozen] [Updated: 2026-11-26]`
+  - `[v1-3-4-wave2-remediation] docs/specs/v1-3-4-wave2-remediation.md [Frozen] [Updated: 2026-12-13]`
   - When reading specs: only open files tagged with the current task's module.
 - **Canonical Commands**:
   - `/spec-intake`: Import external specs (from other LLMs, documents, or natural language). Handles large product specs via decomposition. Runs before `/bootstrap`.
@@ -118,8 +119,18 @@ GLOBAL-CANDIDATE [Patch Path Fallback]: When `apply_patch` is unstable on this W
 - [Private-Field-Output-Strip]: Internal secret fields (`_raw_value`) must be stripped at `Scanner._post_process()` exit, disk cache persistence, JSON reporter, and baseline export — and pre-populated or sibling-secret line contexts must be redacted unconditionally before stripping `_raw_value` so cache hits never re-read unmasked lines.
 - [Instance-Opener-Isolation]: Network checkers (`HallucinationChecker`) must bind proxy/TLS handlers (`handlers.append(...)` before `build_opener`) to an instance `self.opener` and never call process-global `urllib.request.install_opener()`.
 - [Commonpath-Binary-Guard]: Subprocess binary resolvers (`_get_secure_git`) must validate both PATH entries (`os.path.isabs`) and resolved binary candidates via `os.path.commonpath(normcase(realpath(...)))` to block repository subdirectory and symlink hijacking, paired with explicit `timeout` and `GIT_CONFIG*` env stripping.
+- [TagStack-Amortized-Linear]: Hand-rolled XML/HTML fallback tag-stack walkers must track active open-tag counts (`tag_counts[tag]`) and gate unwind loops on `tag_counts.get(close_tag, 0) > 0`; otherwise repeated unmatched closing tags (`<g>*N + </svg>*N`) degrade to `O(N^2)` CPU DoS.
 
 ## Ship History
+
+### Ship-v1.3.4-wave2-audit-remediation-2026-12-13
+- v1.3.4 Patch Release — Wave 2 Audit Remediation (E11-F1, E11-F2, E11-F4) shipped:
+  - Hardened `SilentInstaller` (`src/ghostcheck/checks/silent_installer.py`) with 10-line proximity HITL scoping, standalone single-dash short-flag & boundary-aware quiet-flag detection (eliminating `--user`/`--no-deps`/`--save-dev` FPs), exact regex-span action slicing for `poetry add`/`uv add`/`npm install`, and `MAX_RESOLVE_DEPTH = 32` + cycle protection in `PackageInstallVisitor._resolve_command`.
+  - Replaced `re.DOTALL` cross-rule/quadratic regexes with linear O(N) parsers across `CIAuditor` (`src/ghostcheck/checks/ci_auditor.py`), `IaCScanner` (`src/ghostcheck/checks/iac_scanner.py`, `---` multi-doc K8s `Secret` scoping), `FirebaseRulesAuditor` (`src/ghostcheck/checks/firebase_rules_auditor.py`, statement-scoped `request.auth == null`), and `DockerRiskChecker` (`src/ghostcheck/checks/docker.py`, logical `\`-continuation `ENV` parsing).
+  - Hardened `MultimodalPolyglotScanner` (`src/ghostcheck/checks/multimodal_polyglot_scanner.py`) with `child.tail` + mid-word `<tspan>` split scanning and an amortized O(N) `tag_counts`-guarded inherited-visibility fallback stack; refined `DataExfiltrationDetector` (`src/ghostcheck/checks/data_exfiltration_detector.py`) to scope bare `"metadata"` SSRF to URL hosts + ECS `169.254.170.2`, eliminate prose string-literal FPs (`"password"`/`"token"`), and fix camelCase JS `fs.writeFileSync`/`fs.writeFile` text-fallback matching.
+  - Added 107 TDD & adversarial regression tests (`tests/test_v1_3_4_e11_f1_silent_installer.py`, `tests/test_v1_3_4_e11_f2_regex_hardening.py`, `tests/test_v1_3_4_e11_f4_svg_exfil.py`) and synchronized version `1.3.4` and `623 passed` across `pyproject.toml`, `src/ghostcheck/__init__.py`, `src/ghostcheck/checks/hallucination.py`, `CITATION.cff`, `uv.lock`, `README.md`, `README_zh-TW.md`, and `docs/specs/_product-backlog.md`.
+- Tests: Pass (623/623 pytest passed, Grade A 100/100 offline self-scan, `uv lock --check` passed).
+- Review: Pass (`independence: isolated-subagent invoke_subagent` — Independent Pre-Commit & Red Team Reviewer `20c45ec3-10c3-4b67-aca2-0cdaa6962ea8` Round-2 verdict: Spec AC-1~AC-3 PASS, Security Verdict PASS [0 CRITICAL/HIGH/MEDIUM], Red Team Verdict PASS WITH NOTES, Ready to commit: Yes).
 
 ### Ship-v1.3.3-security-and-audit-remediation-2026-11-26
 - v1.3.3 Patch Release — Wave 1 Security Hardening, Zero-Leak Secret Stripping, Report XSS/SARIF Compliance & Core Isolation shipped:

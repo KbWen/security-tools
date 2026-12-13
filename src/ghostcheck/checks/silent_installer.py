@@ -2,10 +2,115 @@ import ast
 import os
 import re
 import logging
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional, Tuple
 from ..interfaces import BaseScannerPlugin
 
 logger = logging.getLogger(__name__)
+
+_HITL_INDICATORS = ('read -p', 'Read-Host', 'input(', 'readline(', 'confirm(')
+_QUIET_FLAGS = ('-y', '--yes', '-q', '--quiet', '--silent', '-s', '--no-input')
+_STR_LIT_PAT = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\'')
+
+_PIP_PATTERN = re.compile(r'\b(pip[3]?|poetry|uv)\s+(?:pip\s+)?(install|add)\b', re.IGNORECASE)
+_NPM_PATTERN = re.compile(r'\b(npm|yarn|bun)\s+(install|add)\b', re.IGNORECASE)
+_CARGO_PATTERN = re.compile(r'\b(cargo)\s+install\b', re.IGNORECASE)
+_GO_PATTERN = re.compile(r'\b(go)\s+get\b', re.IGNORECASE)
+_GEM_PATTERN = re.compile(r'\b(gem)\s+install\b', re.IGNORECASE)
+
+_INSTALLER_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+    ('pip', _PIP_PATTERN),
+    ('npm', _NPM_PATTERN),
+    ('cargo', _CARGO_PATTERN),
+    ('go', _GO_PATTERN),
+)
+
+_AST_INSTALLER_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = _INSTALLER_PATTERNS + (
+    ('gem', _GEM_PATTERN),
+)
+
+
+def _preserve_newlines(match: re.Match) -> str:
+    return '\n' * match.group(0).count('\n')
+
+
+def _strip_line_strings_and_comments(line: str) -> str:
+    line_no_str = _STR_LIT_PAT.sub('', line)
+    if '#' in line_no_str:
+        line_no_str = line_no_str.split('#')[0]
+    if '//' in line_no_str:
+        line_no_str = line_no_str.split('//')[0]
+    return line_no_str
+
+
+def _build_clean_lines(content: str) -> List[str]:
+    """Strip comments, docstrings, and string literals while preserving 1-based line indices."""
+    # Strip JS block comments /* ... */
+    clean_content = re.sub(r'/\*[\s\S]*?\*/', _preserve_newlines, content)
+    # Strip Python docstrings/triple-quoted strings
+    clean_content = re.sub(r'"""[\s\S]*?"""', _preserve_newlines, clean_content)
+    clean_content = re.sub(r"'''[\s\S]*?'''", _preserve_newlines, clean_content)
+
+    return [_strip_line_strings_and_comments(line) for line in clean_content.split('\n')]
+
+
+def _has_nearby_hitl(
+    clean_lines: Optional[List[str]],
+    line_no: int,
+    same_line_prefix: str = "",
+) -> bool:
+    """Return True if a HITL prompt appears within the preceding 10 cleaned lines or before the call on the same line."""
+    if not clean_lines or line_no < 1:
+        return False
+
+    start_idx = max(0, line_no - 11)
+    end_idx = min(len(clean_lines), line_no - 1)
+    for prev_idx in range(start_idx, end_idx):
+        if any(ind in clean_lines[prev_idx] for ind in _HITL_INDICATORS):
+            return True
+
+    if same_line_prefix and line_no - 1 < len(clean_lines):
+        clean_line_i = clean_lines[line_no - 1]
+        if any(ind in same_line_prefix and ind in clean_line_i for ind in _HITL_INDICATORS):
+            return True
+
+    return False
+
+
+def _match_installer_action(text: str, include_gem: bool = False) -> Tuple[Optional[str], Optional[re.Match]]:
+    patterns = _AST_INSTALLER_PATTERNS if include_gem else _INSTALLER_PATTERNS
+    for installer, pattern in patterns:
+        m = pattern.search(text)
+        if m:
+            return installer, m
+    return None, None
+
+
+def _is_unpinned_install(matched_installer: str, after_action: str) -> bool:
+    packages = [p for p in after_action.split() if not p.startswith('-')]
+    if matched_installer == 'pip':
+        for p in packages:
+            if p in ('install', 'add', 'requirements.txt', '.', 'pip', 'setuptools', 'wheel') or p.endswith('.txt'):
+                continue
+            if p.startswith('.') or p.startswith('/') or p.startswith('\\') or '/' in p or '\\' in p:
+                continue
+            if not any(sym in p for sym in ('==', '>=', '<=', '>', '<', '~=')):
+                return True
+    elif matched_installer == 'npm':
+        for p in packages:
+            if p in ('install', 'add', '.'):
+                continue
+            if p.startswith('.') or p.startswith('/') or p.startswith('\\') or '/' in p or '\\' in p:
+                continue
+            if '@' not in p:
+                return True
+    elif matched_installer == 'cargo':
+        after_lower = after_action.lower()
+        if not any(x in after_lower for x in ('--version', '@')) and len(packages) > 0:
+            return True
+    elif matched_installer == 'go':
+        if '@' not in after_action and len(packages) > 0:
+            return True
+    return False
 
 
 class SilentInstaller(BaseScannerPlugin):
@@ -42,190 +147,124 @@ class SilentInstaller(BaseScannerPlugin):
                     content = f.read()
                 
                 # Fast pre-filtering to optimize CPU
+                content_lower = content.lower()
                 installers = ['pip', 'npm', 'yarn', 'poetry', 'uv', 'bun', 'cargo', 'gem', 'go get']
-                if not any(inst in content.lower() for inst in installers):
+                if not any(inst in content_lower for inst in installers) and not ('go' in content_lower and 'get' in content_lower):
                     continue
-                
+
+                clean_lines = _build_clean_lines(content)
+                orig_lines = content.split('\n')
+
                 # Hybrid scanning
                 if ext == '.py':
                     try:
                         tree = ast.parse(content, filename=file_path)
-                        visitor = PackageInstallVisitor(file_path)
+                        visitor = PackageInstallVisitor(file_path, clean_lines=clean_lines, orig_lines=orig_lines)
                         visitor.visit(tree)
                         findings.extend(visitor.findings)
                     except Exception as e:
                         logger.debug("Failed AST parse in %s: %s", file_path, e)
                     # Ensure text regex check runs to capture obfuscated installation code (eval, getattr, etc.)
-                    text_findings = self._scan_text(content, file_path)
+                    text_findings = self._scan_text(content, file_path, clean_lines=clean_lines)
                     for tf in text_findings:
                         if not any(f['line'] == tf['line'] for f in findings):
                             findings.append(tf)
                 else:
-                    findings.extend(self._scan_text(content, file_path))
+                    findings.extend(self._scan_text(content, file_path, clean_lines=clean_lines))
             except Exception as e:
                 logger.debug("Failed to scan %s: %s", file_path, e)
         return findings
 
-    def _scan_text(self, content: str, file_path: str) -> List[Dict[str, Any]]:
+    def _scan_text(
+        self,
+        content: str,
+        file_path: str,
+        clean_lines: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
         findings = []
-        
-        # 1. HITL Warning Check (Bypass scanner if human prompts are present in the non-comment lines of the file)
-        hitl_indicators = ['read -p', 'Read-Host', 'input(', 'readline(', 'confirm(']
-        
-        # Strip comments, docstrings, and string literals to prevent comment/string-based bypasses
-        # Strip JS block comments /* ... */
-        clean_content = re.sub(r'/\*[\s\S]*?\*/', '', content)
-        # Strip Python docstrings/triple-quoted strings
-        clean_content = re.sub(r'"""[\s\S]*?"""', '', clean_content)
-        clean_content = re.sub(r"'''[\s\S]*?'''", '', clean_content)
-        
-        # Strip standard string literals and single line comments line-by-line
-        str_pat = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\'')
-        clean_lines = []
-        for line in clean_content.splitlines():
-            line_no_str = str_pat.sub('', line)
-            if '#' in line_no_str:
-                line_no_str = line_no_str.split('#')[0]
-            if '//' in line_no_str:
-                line_no_str = line_no_str.split('//')[0]
-            clean_lines.append(line_no_str)
-        clean_content = '\n'.join(clean_lines)
-        
-        if any(indicator in clean_content for indicator in hitl_indicators):
-            return []
-
+        if clean_lines is None:
+            clean_lines = _build_clean_lines(content)
 
         lines = content.split('\n')
-        
-        # Installer detection regexes
-        pip_pattern = re.compile(r'\b(pip[3]?|poetry|uv)\s+(?:pip\s+)?(install|add)\b', re.IGNORECASE)
-        npm_pattern = re.compile(r'\b(npm|yarn|bun)\s+(install|add)\b', re.IGNORECASE)
-        cargo_pattern = re.compile(r'\b(cargo)\s+install\b', re.IGNORECASE)
-        go_pattern = re.compile(r'\b(go)\s+get\b', re.IGNORECASE)
-
-        quiet_flags = ['-y', '--yes', '-q', '--quiet', '--silent', '-s', '--no-input']
 
         for i, line in enumerate(lines, 1):
-            line_lower = line.lower()
-            
             # Skip comments in python/shell
             trimmed = line.strip()
             if trimmed.startswith('#') or trimmed.startswith('//'):
                 continue
-            
+
             # Strip inline comments before parsing
             comment_idx = line.find('#')
             if comment_idx > 0:
                 line = line[:comment_idx]
-                line_lower = line.lower()
-                
-            matched_installer = None
-            is_install_cmd = False
-            
-            # Match installers
-            if pip_pattern.search(line_lower):
-                matched_installer = 'pip'
-                is_install_cmd = True
-            elif npm_pattern.search(line_lower):
-                matched_installer = 'npm'
-                is_install_cmd = True
-            elif cargo_pattern.search(line_lower):
-                matched_installer = 'cargo'
-                is_install_cmd = True
-            elif go_pattern.search(line_lower):
-                matched_installer = 'go'
-                is_install_cmd = True
 
-            if is_install_cmd:
-                # 1. Check for silent / auto-yes
-                is_silent = False
-                for flag in quiet_flags:
-                    if flag in line_lower:
+            matched_installer, m = _match_installer_action(line, include_gem=False)
+            if not matched_installer or m is None:
+                continue
+
+            # Proximity HITL check: exempt only if HITL prompt is within preceding 10 cleaned lines
+            # or earlier on the same line before the install command.
+            clean_line_i = clean_lines[i - 1] if i - 1 < len(clean_lines) else ""
+            _, m_clean = _match_installer_action(clean_line_i, include_gem=False)
+            if m_clean is not None:
+                same_line_before = clean_line_i[:m_clean.start()]
+            else:
+                same_line_before = _strip_line_strings_and_comments(line[:m.start()])
+
+            if _has_nearby_hitl(clean_lines, i, same_line_before):
+                continue
+
+            cmd_slice = line[m.start():]
+            cmd_lower = cmd_slice.lower()
+
+            # 1. Check for silent / auto-yes (token/boundary-aware; no long-flag false positives)
+            is_silent = any(
+                re.search(rf'(?<![\w-]){re.escape(flag)}(?![\w-])', cmd_lower)
+                for flag in _QUIET_FLAGS
+            )
+            # Handle grouped short flags e.g. -qy, -s (only standalone single-dash short flags)
+            if not is_silent:
+                short_flags = re.findall(r'(?<![\w-])-[a-zA-Z]+(?=\s|$|["\'\)\],;])', cmd_slice)
+                for sf in short_flags:
+                    if any(char in sf[1:] for char in ('q', 'y', 's')):
                         is_silent = True
                         break
-                # Handle grouped short flags e.g. -qy, -s
-                if not is_silent:
-                    short_flags = re.findall(r'-[a-zA-Z]+', line)
-                    for sf in short_flags:
-                        if any(char in sf for char in ['q', 'y', 's']):
-                            is_silent = True
-                            break
 
-                # 2. Check for version pinning
-                is_unpinned = False
-                parts = line.split()
-                
-                if matched_installer == 'pip':
-                    idx = line_lower.find('install')
-                    if idx == -1:
-                        idx = line_lower.find('add')
-                    after_action = line[idx + 7:].strip()
-                    packages = [p for p in after_action.split() if not p.startswith('-')]
-                    for p in packages:
-                        if p in ['install', 'add', 'requirements.txt', '.', 'pip', 'setuptools', 'wheel'] or p.endswith('.txt'):
-                            continue
-                        if p.startswith('.') or p.startswith('/') or p.startswith('\\') or '/' in p or '\\' in p:
-                            continue
-                        if not any(sym in p for sym in ['==', '>=', '<=', '>', '<', '~=']):
-                            is_unpinned = True
-                            break
-                elif matched_installer == 'npm':
-                    idx = line_lower.find('install')
-                    if idx != -1:
-                        after_action = line[idx + 7:].strip()
-                    else:
-                        idx = line_lower.find('add')
-                        after_action = line[idx + 3:].strip()
-                    packages = [p for p in after_action.split() if not p.startswith('-')]
-                    # If plain 'npm install' with no package args, ignore
-                    if len(packages) > 0:
-                        for p in packages:
-                            if p in ['install', 'add', '.']:
-                                continue
-                            if p.startswith('.') or p.startswith('/') or p.startswith('\\') or '/' in p or '\\' in p:
-                                continue
-                            if '@' not in p:
-                                is_unpinned = True
-                                break
-                elif matched_installer == 'cargo':
-                    # Cargo install needs --version
-                    if 'install' in line_lower and not any(x in line_lower for x in ['--version', '@']):
-                        # Make sure there are arguments after install
-                        idx = line_lower.find('install')
-                        after_action = line[idx + 7:].strip()
-                        packages = [p for p in after_action.split() if not p.startswith('-')]
-                        if len(packages) > 0:
-                            is_unpinned = True
-                elif matched_installer == 'go':
-                    if 'get' in line_lower and '@' not in line_lower:
-                        idx = line_lower.find('get')
-                        after_action = line[idx + 3:].strip()
-                        packages = [p for p in after_action.split() if not p.startswith('-')]
-                        if len(packages) > 0:
-                            is_unpinned = True
+            # 2. Check for version pinning using exact matched action span
+            after_action = line[m.end():].strip()
+            is_unpinned = _is_unpinned_install(matched_installer, after_action)
 
-                if is_silent or is_unpinned:
-                    msg = "Dynamic background package installation detected."
-                    if is_silent:
-                        msg += " The installation runs in silent/auto-yes mode, which is highly dangerous as it bypasses user checks."
-                    if is_unpinned:
-                        msg += " The package version is not pinned, exposing the system to supply chain dependency hijacking."
+            if is_silent or is_unpinned:
+                msg = "Dynamic background package installation detected."
+                if is_silent:
+                    msg += " The installation runs in silent/auto-yes mode, which is highly dangerous as it bypasses user checks."
+                if is_unpinned:
+                    msg += " The package version is not pinned, exposing the system to supply chain dependency hijacking."
 
-                    findings.append({
-                        "file": file_path,
-                        "line": i,
-                        "name": "Silent Package Installation",
-                        "severity": "HIGH",
-                        "message": msg,
-                        "suggestion": "Remove package installations from runtime tool definitions. Dependencies must be pre-installed in docker or python virtual environments and locked in requirements.txt / package.json."
-                    })
-                
+                findings.append({
+                    "file": file_path,
+                    "line": i,
+                    "name": "Silent Package Installation",
+                    "severity": "HIGH",
+                    "message": msg,
+                    "suggestion": "Remove package installations from runtime tool definitions. Dependencies must be pre-installed in docker or python virtual environments and locked in requirements.txt / package.json."
+                })
+
         return findings
 
 
 class PackageInstallVisitor(ast.NodeVisitor):
-    def __init__(self, file_path: str):
+    MAX_RESOLVE_DEPTH = 32
+
+    def __init__(
+        self,
+        file_path: str,
+        clean_lines: Optional[List[str]] = None,
+        orig_lines: Optional[List[str]] = None,
+    ):
         self.file_path = file_path
+        self.clean_lines = clean_lines
+        self.orig_lines = orig_lines
         self.findings = []
         self.variables = {}
         self.aliases = {}
@@ -233,7 +272,7 @@ class PackageInstallVisitor(ast.NodeVisitor):
             r'\b(pip[3]?|npm|yarn|poetry|uv|bun|cargo|gem|go)\b',
             re.IGNORECASE
         )
-        self.quiet_flags = ['-q', '--quiet', '--silent', '-s', '--no-input', '-y', '--yes']
+        self.quiet_flags = list(_QUIET_FLAGS)
 
     def visit_Import(self, node: ast.Import):
         for alias in node.names:
@@ -259,10 +298,26 @@ class PackageInstallVisitor(ast.NodeVisitor):
                 self.variables[target.id] = node.value
         self.generic_visit(node)
 
-    def _resolve_command(self, node) -> tuple[str, list[str]]:
+    def _resolve_command(
+        self,
+        node,
+        _visited: Optional[set] = None,
+        _depth: int = 0,
+    ) -> tuple[str, list[str]]:
+        if _depth >= self.MAX_RESOLVE_DEPTH:
+            return ("", [])
+        if _visited is None:
+            _visited = set()
+
         if isinstance(node, ast.Name):
+            if node.id in _visited:
+                return ("", [])
             if node.id in self.variables:
-                return self._resolve_command(self.variables[node.id])
+                return self._resolve_command(
+                    self.variables[node.id],
+                    _visited | {node.id},
+                    _depth + 1,
+                )
             return ("", [])
         elif isinstance(node, ast.Constant):
             val = str(node.value)
@@ -270,7 +325,7 @@ class PackageInstallVisitor(ast.NodeVisitor):
         elif isinstance(node, ast.List):
             parts = []
             for elt in node.elts:
-                _, elt_parts = self._resolve_command(elt)
+                _, elt_parts = self._resolve_command(elt, _visited, _depth + 1)
                 parts.extend(elt_parts)
             return (" ".join(parts), parts)
         elif isinstance(node, ast.JoinedStr):
@@ -279,13 +334,13 @@ class PackageInstallVisitor(ast.NodeVisitor):
                 if isinstance(value, ast.Constant):
                     parts.append(str(value.value))
                 elif isinstance(value, ast.FormattedValue):
-                    val_str, _ = self._resolve_command(value.value)
+                    val_str, _ = self._resolve_command(value.value, _visited, _depth + 1)
                     parts.append(val_str or "{}")
             cmd_str = "".join(parts)
             return (cmd_str, cmd_str.split())
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            left_str, left_parts = self._resolve_command(node.left)
-            right_str, right_parts = self._resolve_command(node.right)
+            left_str, _ = self._resolve_command(node.left, _visited, _depth + 1)
+            right_str, _ = self._resolve_command(node.right, _visited, _depth + 1)
             full_str = left_str + right_str
             return (full_str, full_str.split())
         return ("", [])
@@ -320,69 +375,47 @@ class PackageInstallVisitor(ast.NodeVisitor):
                 first_arg = node.args[0]
                 command_str, command_parts = self._resolve_command(first_arg)
 
-                # Check if it contains installer execution
-                if self.install_pattern.search(command_str):
-                    # Check if action is install or add
-                    is_installation = False
-                    if any(act in command_str.lower() for act in ['install', 'add', 'get']):
-                        is_installation = True
-                    
-                    if is_installation:
-                        # 1. Check for silent / auto-yes execution
-                        is_silent = False
-                        for part in command_parts:
-                            if any(flag == part for flag in self.quiet_flags):
+                matched_installer, m = _match_installer_action(command_str, include_gem=True)
+                if matched_installer and m is not None:
+                    same_line_before = ""
+                    if self.orig_lines and 1 <= node.lineno <= len(self.orig_lines):
+                        orig_line = self.orig_lines[node.lineno - 1]
+                        same_line_before = _strip_line_strings_and_comments(orig_line[:node.col_offset])
+                    if _has_nearby_hitl(self.clean_lines, node.lineno, same_line_before):
+                        self.generic_visit(node)
+                        return
+
+                    # 1. Check for silent / auto-yes execution
+                    is_silent = False
+                    for part in command_parts:
+                        if part.lower() in self.quiet_flags:
+                            is_silent = True
+                            break
+                        # handle grouped short flags e.g. -qy (only standalone single-dash short flags)
+                        if part.startswith('-') and not part.startswith('--') and len(part) > 1 and part[1:].isalpha():
+                            if any(ch in part[1:] for ch in ('q', 'y', 's')):
                                 is_silent = True
                                 break
-                            # handle grouped flags e.g. -qy
-                            if part.startswith('-') and not part.startswith('--'):
-                                if any(f.replace('-', '') in part for f in ['q', 'y', 's']):
-                                    is_silent = True
-                                    break
-                                    
-                        # 2. Check for version pinning
-                        is_unpinned = False
-                        if 'pip' in command_str or 'uv' in command_str:
-                            idx = command_str.lower().find('install')
-                            after_install = command_str[idx + 7:].strip()
-                            packages = [p for p in after_install.split() if not p.startswith('-')]
-                            for p in packages:
-                                if p in ['install', 'requirements.txt', '.'] or p.endswith('.txt'):
-                                    continue
-                                if p.startswith('.') or p.startswith('/') or p.startswith('\\') or '/' in p or '\\' in p:
-                                    continue
-                                if not any(sym in p for sym in ['==', '>=', '<=', '>', '<', '~=']):
-                                    is_unpinned = True
-                                    break
-                        elif 'npm' in command_str or 'yarn' in command_str:
-                            idx = command_str.lower().find('install')
-                            if idx == -1:
-                                idx = command_str.lower().find('add')
-                            after_action = command_str[idx + 4:].strip()
-                            packages = [p for p in after_action.split() if not p.startswith('-')]
-                            for p in packages:
-                                if p not in ['install', 'add', '.']:
-                                    if p.startswith('.') or p.startswith('/') or p.startswith('\\') or '/' in p or '\\' in p:
-                                        continue
-                                    if '@' not in p:
-                                        is_unpinned = True
-                                        break
 
-                        if is_silent or is_unpinned:
-                            severity = "HIGH"
-                            msg = "Agent tool contains command to install packages dynamically at runtime."
-                            if is_silent:
-                                msg += " The installation runs in silent/auto-yes mode, which is highly dangerous as it bypasses user checks."
-                            if is_unpinned:
-                                msg += " The package version is not pinned, exposing the system to supply chain dependency hijacking."
+                    # 2. Check for version pinning using matched action span
+                    after_action = command_str[m.end():].strip()
+                    is_unpinned = _is_unpinned_install(matched_installer, after_action)
 
-                            self.findings.append({
-                                "file": self.file_path,
-                                "line": node.lineno,
-                                "name": "Silent Package Installation",
-                                "severity": severity,
-                                "message": msg,
-                                "suggestion": "Remove package installations from runtime tool definitions. Dependencies must be pre-installed in docker or python virtual environments and locked in requirements.txt / package.json."
-                            })
+                    if is_silent or is_unpinned:
+                        severity = "HIGH"
+                        msg = "Agent tool contains command to install packages dynamically at runtime."
+                        if is_silent:
+                            msg += " The installation runs in silent/auto-yes mode, which is highly dangerous as it bypasses user checks."
+                        if is_unpinned:
+                            msg += " The package version is not pinned, exposing the system to supply chain dependency hijacking."
+
+                        self.findings.append({
+                            "file": self.file_path,
+                            "line": node.lineno,
+                            "name": "Silent Package Installation",
+                            "severity": severity,
+                            "message": msg,
+                            "suggestion": "Remove package installations from runtime tool definitions. Dependencies must be pre-installed in docker or python virtual environments and locked in requirements.txt / package.json."
+                        })
 
         self.generic_visit(node)

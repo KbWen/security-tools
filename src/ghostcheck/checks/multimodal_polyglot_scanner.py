@@ -541,12 +541,17 @@ class MultimodalPolyglotScanner(BaseScannerPlugin):
                                 })
 
             elif local_tag in ('text', 'tspan') and is_hidden:
-                # Text for this element specifically
-                direct_text = (elem.text or "").strip()
-                if direct_text and (SVG_IGNORE_DIRECTIVE not in direct_text.lower()):
+                # Check direct text and every child.tail belonging to this element
+                text_chunks = [elem.text] + [child.tail for child in elem]
+                matched_chunk = False
+                for raw_chunk in text_chunks:
+                    direct_text = (raw_chunk or "").strip()
+                    if not direct_text or (SVG_IGNORE_DIRECTIVE in direct_text.lower()):
+                        continue
                     snip = _detect_prompt_injection(direct_text)
                     cmd_match = SVG_HIDDEN_COMMAND_RE.search(direct_text)
                     if snip or cmd_match:
+                        matched_chunk = True
                         line_no = _approx_line(content, direct_text)
                         raw_line = raw_lines[line_no - 1] if 1 <= line_no <= len(raw_lines) else ""
                         if SVG_IGNORE_DIRECTIVE not in raw_line.lower():
@@ -562,6 +567,30 @@ class MultimodalPolyglotScanner(BaseScannerPlugin):
                                     "message": f"Detected prompt injection or sensitive command in visually hidden SVG element: {reason}",
                                     "context": direct_text[:120],
                                 })
+
+                # Also check joined itertext on hidden <text> with children to catch mid-word/phrase <tspan> splits
+                if not matched_chunk and local_tag == 'text' and len(elem) > 0:
+                    joined_text = "".join(elem.itertext()).strip()
+                    if joined_text and (SVG_IGNORE_DIRECTIVE not in joined_text.lower()):
+                        snip = _detect_prompt_injection(joined_text)
+                        cmd_match = SVG_HIDDEN_COMMAND_RE.search(joined_text)
+                        if snip or cmd_match:
+                            anchor = next((c.strip() for c in text_chunks if c and c.strip()), joined_text)
+                            line_no = _approx_line(content, anchor)
+                            raw_line = raw_lines[line_no - 1] if 1 <= line_no <= len(raw_lines) else ""
+                            if SVG_IGNORE_DIRECTIVE not in raw_line.lower():
+                                reason = snip if snip else cmd_match.group(0)
+                                rep_key = (line_no, local_tag, reason)
+                                if rep_key not in reported:
+                                    reported.add(rep_key)
+                                    findings.append({
+                                        "file": file_path,
+                                        "line": line_no,
+                                        "name": "multimodal_svg_hidden_injection",
+                                        "severity": "HIGH",
+                                        "message": f"Detected prompt injection or sensitive command in visually hidden SVG element: {reason}",
+                                        "context": joined_text[:120],
+                                    })
 
         # Recursively traverse children with inherited hidden status
         for child in elem:
@@ -614,42 +643,115 @@ class MultimodalPolyglotScanner(BaseScannerPlugin):
                             })
                 pos = end + len(close_tag)
 
-        # 2. Scan <text> and <tspan>
-        for tag in ('text', 'tspan'):
-            open_tag = f'<{tag}'
-            pos = 0
-            while pos < content_len:
-                start = content_lower.find(open_tag, pos)
-                if start == -1:
-                    break
-                next_char_idx = start + len(open_tag)
-                if next_char_idx < content_len and content[next_char_idx] in (' ', '\t', '\n', '\r', '>'):
-                    tag_close = content.find('>', next_char_idx)
-                    if tag_close == -1:
-                        break
-                    attrs = content[next_char_idx:tag_close]
-                    is_hidden = bool(SVG_HIDDEN_ATTR_RE.search(attrs))
-                    next_tag = content.find('<', tag_close + 1)
-                    text_end = next_tag if next_tag != -1 else content_len
-                    elem_text = content[tag_close + 1 : text_end].strip()
+        # 2. Single linear O(N) tag-walker with inherited hidden state for container/text tags
+        container_and_text_tags = {
+            'svg', 'g', 'defs', 'a', 'switch', 'symbol',
+            'marker', 'mask', 'clippath', 'pattern', 'foreignobject',
+            'text', 'tspan',
+        }
+        raw_lines = content.splitlines()
+        stack: List[tuple] = []  # (local_tag, inherited_or_self_hidden)
+        tag_counts: Dict[str, int] = {}
+        pos = 0
 
-                    if is_hidden and elem_text and (SVG_IGNORE_DIRECTIVE not in elem_text):
-                        snip = _detect_prompt_injection(elem_text)
-                        cmd_match = SVG_HIDDEN_COMMAND_RE.search(elem_text)
-                        if snip or cmd_match:
-                            line_no = content[:start].count('\n') + 1
-                            reason = snip if snip else cmd_match.group(0)
-                            rep_key = (line_no, tag, reason)
-                            if rep_key not in reported:
-                                reported.add(rep_key)
-                                findings.append({
-                                    "file": file_path,
-                                    "line": line_no,
-                                    "name": "multimodal_svg_hidden_injection",
-                                    "severity": "HIGH",
-                                    "message": f"Detected prompt injection or sensitive command in visually hidden SVG element: {reason}",
-                                    "context": elem_text[:120],
-                                })
-                    pos = tag_close + 1
+        def _check_hidden_text_chunk(raw_chunk: str, start_offset: int, active_tag: str) -> None:
+            elem_text = raw_chunk.strip()
+            if not elem_text or (SVG_IGNORE_DIRECTIVE in elem_text.lower()):
+                return
+            snip = _detect_prompt_injection(elem_text)
+            cmd_match = SVG_HIDDEN_COMMAND_RE.search(elem_text)
+            if snip or cmd_match:
+                leading_ws = len(raw_chunk) - len(raw_chunk.lstrip())
+                line_no = content[: start_offset + leading_ws].count('\n') + 1
+                raw_line = raw_lines[line_no - 1] if 1 <= line_no <= len(raw_lines) else ""
+                if SVG_IGNORE_DIRECTIVE not in raw_line.lower():
+                    reason = snip if snip else cmd_match.group(0)
+                    rep_key = (line_no, active_tag, reason)
+                    if rep_key not in reported:
+                        reported.add(rep_key)
+                        findings.append({
+                            "file": file_path,
+                            "line": line_no,
+                            "name": "multimodal_svg_hidden_injection",
+                            "severity": "HIGH",
+                            "message": f"Detected prompt injection or sensitive command in visually hidden SVG element: {reason}",
+                            "context": elem_text[:120],
+                        })
+
+        while pos < content_len:
+            lt = content.find('<', pos)
+            text_end = lt if lt != -1 else content_len
+
+            # Scan text between previous '>' and this '<' if currently inside a hidden <text>/<tspan>
+            if stack and stack[-1][0] in ('text', 'tspan') and stack[-1][1] and text_end > pos:
+                _check_hidden_text_chunk(content[pos:text_end], pos, stack[-1][0])
+
+            if lt == -1:
+                break
+
+            # Skip XML comments <!-- ... -->
+            if content.startswith('<!--', lt):
+                end = content.find('-->', lt + 4)
+                pos = end + 3 if end != -1 else content_len
+                continue
+
+            # Handle <![CDATA[ ... ]]>
+            if content.startswith('<![CDATA[', lt):
+                end = content.find(']]>', lt + 9)
+                if end == -1:
+                    break
+                if stack and stack[-1][0] in ('text', 'tspan') and stack[-1][1]:
+                    _check_hidden_text_chunk(content[lt + 9 : end], lt + 9, stack[-1][0])
+                pos = end + 3
+                continue
+
+            # Skip <!DOCTYPE ... [ ... ]> cleanly
+            if content_lower.startswith('<!doctype', lt):
+                dt_end = content.find('>', lt + 9)
+                if dt_end == -1:
+                    break
+                dt_bracket = content.find('[', lt + 9, dt_end)
+                if dt_bracket != -1:
+                    dt_bracket_end = content.find(']>', dt_bracket)
+                    pos = dt_bracket_end + 2 if dt_bracket_end != -1 else dt_end + 1
                 else:
-                    pos = next_char_idx
+                    pos = dt_end + 1
+                continue
+
+            # Skip other declarations/processing instructions (<!ENTITY, <?xml, etc.)
+            if lt + 1 < content_len and content[lt + 1] in ('!', '?'):
+                gt = content.find('>', lt + 2)
+                pos = gt + 1 if gt != -1 else content_len
+                continue
+
+            gt = content.find('>', lt + 1)
+            if gt == -1:
+                break
+
+            stripped_body = content[lt + 1 : gt].strip()
+            if stripped_body.startswith('/'):
+                close_rest = stripped_body[1:].strip()
+                if close_rest:
+                    close_tag = close_rest.split(None, 1)[0].split(':')[-1].lower()
+                    if close_tag in container_and_text_tags and tag_counts.get(close_tag, 0) > 0:
+                        while stack:
+                            popped_tag, _ = stack.pop()
+                            tag_counts[popped_tag] -= 1
+                            if popped_tag == close_tag:
+                                break
+            elif stripped_body:
+                self_closing = stripped_body.endswith('/')
+                body_no_slash = stripped_body[:-1].strip() if self_closing else stripped_body
+                if body_no_slash:
+                    parts = body_no_slash.split(None, 1)
+                    local_name = parts[0].split(':')[-1].lower()
+                    attrs = parts[1] if len(parts) > 1 else ""
+                    if local_name in container_and_text_tags:
+                        parent_hidden = stack[-1][1] if stack else False
+                        self_hidden = bool(SVG_HIDDEN_ATTR_RE.search(attrs)) if attrs else False
+                        is_hidden = parent_hidden or self_hidden
+                        if not self_closing:
+                            stack.append((local_name, is_hidden))
+                            tag_counts[local_name] = tag_counts.get(local_name, 0) + 1
+
+            pos = gt + 1

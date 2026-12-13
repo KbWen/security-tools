@@ -17,12 +17,107 @@ except ImportError:
 # Match potential key/token candidates (base64, hex, or typical high-density strings)
 TOKEN_CANDIDATE_PAT = re.compile(r'\b[a-zA-Z0-9+/=_-]{20,512}\b')
 
+# Explicit inline secret assignment syntax inside string literals
+INLINE_SECRET_RE = re.compile(
+    r'(?i)\b(?:api_key|secret|password|token|private_key|passphrase|credentials)\s*[:=]\s*\S{4,}'
+)
+
 BENIGN_TOKEN_NAMES = {
     'max_tokens', 'max_output_tokens', 'max_completion_tokens',
     'min_tokens', 'prompt_tokens', 'completion_tokens', 'total_tokens',
     'token_count', 'num_tokens', 'tokenizer', 'tokens_used',
     'input_tokens', 'output_tokens', 'cached_tokens', 'reasoning_tokens',
 }
+
+
+def _strip_quoted_literals(text: str) -> str:
+    """
+    Linear O(N) stripper for quoted string literals, preserving JS template
+    interpolation bodies (${...}) while replacing literal text with spaces.
+    """
+    out: List[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'"):
+            if text[i : i + 3] == ch * 3:
+                quote = ch * 3
+                i += 3
+                out.append(' ')
+                while i < n:
+                    if text[i] == '\\' and i + 1 < n:
+                        i += 2
+                        continue
+                    if text[i : i + 3] == quote:
+                        i += 3
+                        break
+                    i += 1
+                continue
+            i += 1
+            out.append(' ')
+            while i < n:
+                c = text[i]
+                if c == '\\' and i + 1 < n:
+                    i += 2
+                    continue
+                if c == ch:
+                    i += 1
+                    break
+                if c == '\n':
+                    break
+                i += 1
+            continue
+        elif ch == '`':
+            i += 1
+            out.append(' ')
+            while i < n:
+                c = text[i]
+                if c == '\\' and i + 1 < n:
+                    i += 2
+                    continue
+                if c == '`':
+                    i += 1
+                    break
+                if c == '$' and i + 1 < n and text[i + 1] == '{':
+                    i += 2
+                    out.append(' ')
+                    brace_depth = 1
+                    while i < n and brace_depth > 0:
+                        bc = text[i]
+                        if bc in ('"', "'", '`'):
+                            q = bc
+                            i += 1
+                            out.append(' ')
+                            while i < n:
+                                sc = text[i]
+                                if sc == '\\' and i + 1 < n:
+                                    i += 2
+                                    continue
+                                if sc == q:
+                                    i += 1
+                                    break
+                                if sc == '\n' and q != '`':
+                                    break
+                                i += 1
+                            continue
+                        if bc == '{':
+                            brace_depth += 1
+                        elif bc == '}':
+                            brace_depth -= 1
+                            if brace_depth == 0:
+                                out.append(' ')
+                                i += 1
+                                break
+                        out.append(bc)
+                        i += 1
+                    continue
+                i += 1
+            continue
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 def calculate_entropy(text: str) -> float:
     if not text:
@@ -127,17 +222,22 @@ def is_metadata_ip_or_host(text: str) -> bool:
         return True
         
     url_hosts = re.findall(r'https?://([a-zA-Z0-9_\.\-\:\[\]]+)', text)
+    for cand in url_hosts:
+        if not cand:
+            continue
+        cleaned = strip_port_and_brackets(cand)
+        if cleaned and (cleaned == "metadata" or cleaned.startswith("metadata:") or cleaned.endswith(".metadata")):
+            return True
+
     dotted_patterns = re.findall(r'\b[a-zA-Z0-9_\.\-\:\[\]]+\b', text)
     candidates = list(set(url_hosts + dotted_patterns))
-    target_uints = {2852039166, 2822734096, 1684301000, 3221225664}
+    target_uints = {2852039166, 2852039170, 2822734096, 1684301000, 3221225664}
     for cand in candidates:
         if not cand:
             continue
         cleaned = strip_port_and_brackets(cand)
         if not cleaned:
             continue
-        if cleaned == "metadata" or cleaned.startswith("metadata:") or cleaned.endswith(".metadata"):
-            return True
         if cleaned == "fd00:ec2::254" or cleaned == "fd00:ec2:0:0:0:0:0:254":
             return True
             
@@ -472,7 +572,7 @@ class PythonDataExfiltrationVisitor(ast.NodeVisitor):
                     if has_high_entropy_token(const_node.value):
                         self.taint_found = 'high_entropy'
                         return
-                    if self.parent._is_sensitive_name(const_node.value):
+                    if INLINE_SECRET_RE.search(const_node.value):
                         self.taint_found = 'sensitive'
                         return
 
@@ -677,12 +777,14 @@ class PythonDataExfiltrationVisitor(ast.NodeVisitor):
             if isinstance(val, str):
                 if val in ['os.environ', 'os.getenv', 'environ'] or val.startswith('os.environ.') or val.startswith('environ.'):
                     taint = 'env'
-                elif self._is_sensitive_name(val):
-                    taint = 'sensitive'
-                elif has_high_entropy_token(val):
-                    taint = 'high_entropy'
                 elif is_metadata_ip_or_host(val):
                     taint = 'metadata_ssrf'
+                elif has_high_entropy_token(val):
+                    taint = 'high_entropy'
+                elif INLINE_SECRET_RE.search(val):
+                    taint = 'sensitive'
+                elif isinstance(node.value, (ast.Name, ast.Attribute)) and self._is_sensitive_name(val):
+                    taint = 'sensitive'
 
             if not taint:
                 taint = self._check_expression_for_taint(node.value)
@@ -1063,7 +1165,7 @@ class JsDataExfiltrationVisitor:
             for scope in reversed(self.scopes):
                 if var_name in scope:
                     val = scope[var_name].get("value")
-                    if val is not None:
+                    if val:
                         return val
             return var_name
         elif n_type == 'Literal':
@@ -1114,7 +1216,7 @@ class JsDataExfiltrationVisitor:
                     if t:
                         return t
                     val = scope[var_name].get("value")
-                    if val is not None:
+                    if val:
                         return val
             return var_name
         elif n_type == 'MemberExpression':
@@ -1233,7 +1335,7 @@ class JsDataExfiltrationVisitor:
                     if has_high_entropy_token(val):
                         found_taint[0] = 'high_entropy'
                         return
-                    if any(k in val.lower() for k in ['api_key', 'secret', 'password', 'token', 'private_key']):
+                    if INLINE_SECRET_RE.search(val):
                         found_taint[0] = 'sensitive'
                         return
 
@@ -1742,6 +1844,8 @@ class DataExfiltrationDetector(BaseScannerPlugin):
                     is_tainted = True
                 elif has_high_entropy_token(right_side):
                     is_tainted = True
+                elif INLINE_SECRET_RE.search(right_side):
+                    is_tainted = True
                 elif self._is_sensitive_name(var_name):
                     is_tainted = True
                 elif is_metadata_ip_or_host(right_side):
@@ -1783,7 +1887,15 @@ class DataExfiltrationDetector(BaseScannerPlugin):
 
             if args_content:
                 is_ssrf = is_metadata_ip_or_host(args_content) or any(v in args_content for v in metadata_vars)
-                has_leak = is_ssrf or any(x in args_content for x in ['os.environ', 'process.env', 'os.getenv', 'environ.get']) or any(v in args_content for v in tainted_vars) or any(self._is_sensitive_name(token) for token in re.split(r'\W+', args_content)) or has_high_entropy_token(args_content)
+                non_literal_args = _strip_quoted_literals(args_content)
+                has_leak = (
+                    is_ssrf
+                    or any(x in args_content for x in ['os.environ', 'process.env', 'os.getenv', 'environ.get'])
+                    or any(v in args_content for v in tainted_vars)
+                    or any(self._is_sensitive_name(token) for token in re.split(r'\W+', non_literal_args))
+                    or has_high_entropy_token(args_content)
+                    or bool(INLINE_SECRET_RE.search(args_content))
+                )
 
                 if has_leak:
                     name = "AI Data Exfiltration: Metadata API SSRF Leakage" if is_ssrf else "AI Data Exfiltration: LLM Prompt Leakage"
@@ -1821,7 +1933,7 @@ class DataExfiltrationDetector(BaseScannerPlugin):
                     })
 
             # AC3: Public Directory writes
-            is_write = any(x in line for x in ['open(', 'writefilesync', 'writefile', 'write_text', 'write_bytes', 'createwritestream', 'copyfile'])
+            is_write = any(x in line_lower for x in ['open(', 'writefilesync', 'writefile', 'write_text', 'write_bytes', 'createwritestream', 'copyfile'])
             if is_write and self._is_public_directory(line):
                 has_sensitive = False
                 if any(x in line for x in ['os.environ', 'process.env', 'os.getenv', 'environ.get']):

@@ -6,22 +6,46 @@ from ..interfaces import BaseScannerPlugin
 
 logger = logging.getLogger(__name__)
 
+def _strip_yaml_comment(line: str) -> str:
+    """Strip YAML comments (# ...) outside single or double quotes in O(len(line))."""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and in_double:
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            if in_single and i + 1 < n and line[i + 1] == "'":
+                i += 2
+                continue
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if i == 0 or line[i - 1].isspace():
+                return line[:i]
+        i += 1
+    return line
+
+
 class CIAuditor(BaseScannerPlugin):
+    _GHA_WRITE_ALL_META = {
+        "name": "gha_write_all_permission",
+        "severity": "HIGH",
+        "suggestion": "Use least-privilege permissions (read-only or specific resource scopes) instead of write-all.",
+    }
+    _GHA_PRT_META = {
+        "name": "gha_pull_request_target_risk",
+        "severity": "MEDIUM",
+        "suggestion": "Be very careful with pull_request_target. Ensure you are not checking out untrusted code from fork with secrets.",
+    }
+
     def __init__(self):
-        # GitHub Actions patterns
+        # GitHub Actions regex patterns (single-line / bounded, no re.DOTALL)
         self.gha_patterns = [
-            {
-                "name": "gha_write_all_permission",
-                "pattern": r'permissions:\s*(?:["\']?write-all["\']?|\n\s+.*write-all)',
-                "severity": "HIGH",
-                "suggestion": "Use least-privilege permissions (read-only or specific resource scopes) instead of write-all."
-            },
-            {
-                "name": "gha_pull_request_target_risk",
-                "pattern": r'(?:on:\s*(?:\[\s*|.*?\n\s+(?:-\s+)?)?|on:\s+)pull_request_target',
-                "severity": "MEDIUM",
-                "suggestion": "Be very careful with pull_request_target. Ensure you are not checking out untrusted code from fork with secrets."
-            },
             {
                 "name": "gha_unpinned_action",
                 "pattern": r'uses:\s*[^@\s]+@(?![a-fA-F0-9]{40}\b)[a-zA-Z0-9_./-]+', # Flags any mutable tag/branch (not 40-char SHA)
@@ -93,27 +117,148 @@ class CIAuditor(BaseScannerPlugin):
                     logger.debug("Failed to scan %s: %s", file_path, e)
         return findings
 
+    def _scan_gha_yaml_blocks(self, file_path: str, content: str) -> List[Dict]:
+        """Linear O(N) YAML block scanner for GitHub Actions permissions and triggers."""
+        findings: List[Dict] = []
+        in_perm_block = False
+        perm_indent = 0
+        in_on_block = False
+        on_indent = 0
+        in_on_flow = False
+        in_block_scalar = False
+        scalar_indent = 0
+
+        perm_header_re = re.compile(r'^\s*(?:-\s+)?permissions\s*:(.*)$', re.IGNORECASE)
+        on_header_re = re.compile(r'^\s*["\']?on["\']?\s*:(.*)$', re.IGNORECASE)
+        block_scalar_re = re.compile(r'^(?:.*:\s*|-\s*)[|>][+-]?\d*\s*$')
+        write_all_token_re = re.compile(r'^["\']?write-all["\']?$', re.IGNORECASE)
+        prt_inline_re = re.compile(r'(?<![A-Za-z0-9_-])pull_request_target(?![A-Za-z0-9_-])', re.IGNORECASE)
+        prt_block_re = re.compile(r'^(?:-\s+)?["\']?pull_request_target["\']?(?:\s*:.*)?$', re.IGNORECASE)
+
+        for line_num, raw_line in enumerate(content.splitlines(), start=1):
+            clean = _strip_yaml_comment(raw_line)
+            stripped = clean.strip()
+            if not stripped:
+                continue
+
+            indent = len(clean) - len(clean.lstrip())
+
+            if in_block_scalar:
+                if indent <= scalar_indent:
+                    in_block_scalar = False
+                else:
+                    continue
+
+            if in_on_flow:
+                if prt_inline_re.search(stripped):
+                    findings.append({
+                        "file": file_path,
+                        "line": line_num,
+                        "name": self._GHA_PRT_META["name"],
+                        "severity": self._GHA_PRT_META["severity"],
+                        "suggestion": self._GHA_PRT_META["suggestion"],
+                        "context": raw_line.strip(),
+                    })
+                if "]" in stripped:
+                    in_on_flow = False
+                continue
+
+            if in_perm_block:
+                if indent <= perm_indent:
+                    in_perm_block = False
+                else:
+                    if write_all_token_re.match(stripped):
+                        findings.append({
+                            "file": file_path,
+                            "line": line_num,
+                            "name": self._GHA_WRITE_ALL_META["name"],
+                            "severity": self._GHA_WRITE_ALL_META["severity"],
+                            "suggestion": self._GHA_WRITE_ALL_META["suggestion"],
+                            "context": raw_line.strip(),
+                        })
+                    continue
+
+            if in_on_block:
+                if indent < on_indent or (indent == on_indent and not stripped.startswith("-")):
+                    in_on_block = False
+                else:
+                    if prt_block_re.match(stripped):
+                        findings.append({
+                            "file": file_path,
+                            "line": line_num,
+                            "name": self._GHA_PRT_META["name"],
+                            "severity": self._GHA_PRT_META["severity"],
+                            "suggestion": self._GHA_PRT_META["suggestion"],
+                            "context": raw_line.strip(),
+                        })
+                    if block_scalar_re.match(stripped):
+                        in_block_scalar = True
+                        scalar_indent = indent
+                    continue
+
+            m_perm = perm_header_re.match(clean)
+            if m_perm:
+                rest = m_perm.group(1).strip()
+                if rest:
+                    if write_all_token_re.match(rest):
+                        findings.append({
+                            "file": file_path,
+                            "line": line_num,
+                            "name": self._GHA_WRITE_ALL_META["name"],
+                            "severity": self._GHA_WRITE_ALL_META["severity"],
+                            "suggestion": self._GHA_WRITE_ALL_META["suggestion"],
+                            "context": raw_line.strip(),
+                        })
+                else:
+                    in_perm_block = True
+                    perm_indent = indent
+                continue
+
+            m_on = on_header_re.match(clean)
+            if m_on:
+                rest = m_on.group(1).strip()
+                if rest:
+                    if prt_inline_re.search(rest):
+                        findings.append({
+                            "file": file_path,
+                            "line": line_num,
+                            "name": self._GHA_PRT_META["name"],
+                            "severity": self._GHA_PRT_META["severity"],
+                            "suggestion": self._GHA_PRT_META["suggestion"],
+                            "context": raw_line.strip(),
+                        })
+                    elif rest.startswith("[") and "]" not in rest:
+                        in_on_flow = True
+                else:
+                    in_on_block = True
+                    on_indent = indent
+                continue
+
+            if block_scalar_re.match(stripped):
+                in_block_scalar = True
+                scalar_indent = indent
+
+        return findings
+
     def scan_file(self, file_path, content):
         findings = []
-        lines = content.splitlines()
-        
+
         path_lower = file_path.replace('\\', '/').lower()
         is_gha = ".github/workflows" in path_lower
         is_gitlab = ".gitlab-ci" in path_lower
         is_fastlane = "fastfile" in path_lower or "matchfile" in path_lower or "appfile" in path_lower
-        
+
         patterns = []
         if is_gha:
+            findings.extend(self._scan_gha_yaml_blocks(file_path, content))
             patterns = self.gha_patterns
         elif is_gitlab:
             patterns = self.gitlab_patterns
         elif is_fastlane:
             patterns = self.mobile_ci_patterns
-            
+
         for p in patterns:
-            # Use dotall to handle multiline YAML constructs for specific patterns
-            flags = re.IGNORECASE | re.DOTALL if p['name'] in ["gha_write_all_permission", "gha_pull_request_target_risk"] else re.IGNORECASE
-            for match in re.finditer(p['pattern'], content, flags):
+            for match in re.finditer(p['pattern'], content, re.IGNORECASE):
                 start_offset = match.start()
                 
                 # Filter out comments
