@@ -71,40 +71,53 @@ class ShadowAIDetector(BaseScannerPlugin):
             r'(?:require\s*\(\s*[`"\']([^`"\']+)[`"\']\s*\)|from\s+[`"\']([^`"\']+)[`"\']|import\s*\(\s*[`"\']([^`"\']+)[`"\']\s*\))'
         )
         self.local_url_pattern = re.compile(
-            r'(https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(?:\d+)(?:/[a-zA-Z0-9_.-]+)*)',
+            r'(https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d+)(?:/[a-zA-Z0-9_.-]+)*)',
             re.IGNORECASE
+        )
+        self.local_llm_ports = {"11434", "11435", "1234", "5001", "7860", "8081"}
+        self.local_llm_context_re = re.compile(
+            r'(?:ollama|vllm|llama|lmstudio|localai|kobold|tgi|openai|llm|base_url|chat/completions|api/generate|api/chat|/v1(?:/|["\'\s]|$))',
+            re.IGNORECASE,
         )
         self.local_env_vars = ['OLLAMA_HOST', 'OLLAMA_BASE_URL', 'LOCAL_LLM_URL', 'LLAMA_API_BASE', 'VLLM_API_KEY', 'OLLAMA_API_BASE']
 
     def is_sdk_python_unauthorized(self, sdk_name):
         sdk_lower = sdk_name.lower()
+        is_known_ai = (
+            sdk_lower in DEFAULT_AI_SDKS_PYTHON
+            or any(sdk_lower == a or sdk_lower.startswith(a + '.') or a.startswith(sdk_lower + '.') for a in DEFAULT_AI_SDKS_PYTHON)
+        )
         if sdk_lower in self.allowed_sdks or any(sdk_lower == a or a.startswith(sdk_lower + '.') for a in self.allowed_sdks):
             return False
         if self.blocked_sdks:
-            return sdk_lower in self.blocked_sdks
+            return sdk_lower in self.blocked_sdks or any(sdk_lower == b or b.startswith(sdk_lower + '.') for b in self.blocked_sdks)
         if self.allowed_sdks:
-            return True
+            return is_known_ai
         return False
 
     def is_sdk_js_unauthorized(self, sdk_name):
         sdk_lower = sdk_name.lower()
+        is_known_ai = (
+            sdk_lower in DEFAULT_AI_SDKS_JS
+            or any(sdk_lower == x or sdk_lower.startswith(x + "/") for x in DEFAULT_AI_SDKS_JS)
+        )
         if (
             sdk_lower in self.allowed_sdks
-            or any(sdk_lower.startswith(x) for x in self.allowed_sdks)
+            or any(sdk_lower == x or sdk_lower.startswith(x + "/") for x in self.allowed_sdks)
             or any(sdk_lower.startswith(f"@{x}/") for x in self.allowed_sdks)
         ):
             return False
         if self.blocked_sdks:
             if (
                 sdk_lower in self.blocked_sdks
-                or any(sdk_lower.startswith(x) for x in self.blocked_sdks)
+                or any(sdk_lower == x or sdk_lower.startswith(x + "/") for x in self.blocked_sdks)
                 or any(sdk_lower.startswith(f"@{x}/") for x in self.blocked_sdks)
                 or (any("langchain" in x for x in self.blocked_sdks) and sdk_lower.startswith("@langchain/"))
             ):
                 return True
             return False
         if self.allowed_sdks:
-            return True
+            return is_known_ai
         return False
 
     def is_extension_unauthorized(self, ext_id):
@@ -167,9 +180,15 @@ class ShadowAIDetector(BaseScannerPlugin):
         allowed_src_exts = ['.py', '.js', '.ts', '.jsx', '.tsx', '.go', '.java', '.sh', '.bat', '.env']
         if any(filename.endswith(ext) for ext in allowed_src_exts) or filename == '.env':
             for i, line in enumerate(lines):
-                # GSA-04: Local LLM URL detection
+                stripped_line = line.strip()
+                if not stripped_line or stripped_line.startswith(('#', '//')):
+                    continue
+                # GSA-04: Local LLM URL detection (known LLM ports or explicit LLM context)
                 for match in self.local_url_pattern.finditer(line):
                     url = match.group(1)
+                    port = match.group(2)
+                    if port not in self.local_llm_ports and not self.local_llm_context_re.search(line):
+                        continue
                     # Check if allowed
                     if url.lower() not in self.allowed_endpoints:
                         findings.append({

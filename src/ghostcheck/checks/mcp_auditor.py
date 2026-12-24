@@ -121,14 +121,30 @@ class MCPAuditor(BaseScannerPlugin):
             return True
         return False
 
-    def _find_line_number(self, lines: List[str], target_substring: str) -> int:
+    def _find_line_number(self, lines: List[str], target_substring: str, start_idx: int = 0) -> int:
         if not target_substring:
             return 1
         target_sub = target_substring[:40].strip()
+        for i in range(max(0, start_idx), len(lines)):
+            if target_sub in lines[i]:
+                return i + 1
         for i, line in enumerate(lines):
             if target_sub in line:
                 return i + 1
         return 1
+
+    @staticmethod
+    def _is_official_registry_url(url: str) -> bool:
+        from urllib.parse import urlparse
+        try:
+            host = (urlparse(url).hostname or "").lower().rstrip(".")
+        except Exception as e:
+            logger.debug("Failed parsing registry URL %s: %s", url, e)
+            return False
+        if not host:
+            return False
+        official = ("npmjs.org", "pypi.org", "python.org", "pythonhosted.org")
+        return any(host == d or host.endswith("." + d) for d in official)
 
     def _extract_primary_package(self, cmd_name: str, args: List[Any]) -> str:
         """Extract the primary package argument, safely skipping flags and flag parameters."""
@@ -217,24 +233,33 @@ class MCPAuditor(BaseScannerPlugin):
 
             if isinstance(parsed_json, dict):
                 # Determine server configurations
-                server_list = []
+                server_entries = []
                 if "mcpServers" in parsed_json and isinstance(parsed_json["mcpServers"], dict):
-                    server_list = list(parsed_json["mcpServers"].values())
+                    server_entries = list(parsed_json["mcpServers"].items())
                 elif any(k in parsed_json for k in ["command", "args", "host", "address", "bind", "listen", "url", "description", "env"]):
-                    server_list = [parsed_json]
+                    server_entries = [(None, parsed_json)]
                 else:
-                    server_list = [v for v in parsed_json.values() if isinstance(v, dict)]
+                    server_entries = [(k, v) for k, v in parsed_json.items() if isinstance(v, dict)]
 
-                for s_cfg in server_list:
+                search_cursor = 0
+                for srv_key, s_cfg in server_entries:
                     if not isinstance(s_cfg, dict):
                         continue
+                    if srv_key:
+                        srv_line = self._find_line_number(lines, f'"{srv_key}"', search_cursor)
+                        search_cursor = max(0, srv_line - 1)
 
                     # Check env block for hardcoded API keys & host binding
                     env_block = s_cfg.get("env")
                     if isinstance(env_block, dict):
                         for k, v in env_block.items():
-                            line_num = self._find_line_number(lines, f'"{k}"')
-                            if re.search(r'(API_KEY|TOKEN|SECRET)', k, re.IGNORECASE):
+                            line_num = self._find_line_number(lines, f'"{k}"', search_cursor)
+                            k_upper = str(k).upper()
+                            # Skip non-secret token accounting / limit config keys & numeric/bool config values
+                            is_token_limit_key = bool(re.search(r'(?:MAX_?TOKENS?|TOKEN_?(?:LIMIT|COUNT|BUDGET|CAP)|TOKENS_?PER)', k_upper))
+                            val_str = str(v).strip()
+                            is_numeric_or_bool = bool(re.match(r'^(?:\d+(?:\.\d+)?|true|false)$', val_str, re.IGNORECASE))
+                            if re.search(r'(API_KEY|TOKEN|SECRET)', k, re.IGNORECASE) and not is_token_limit_key and not is_numeric_or_bool:
                                 if not self._is_env_placeholder(v):
                                     findings.append({
                                         "file": file_path,
@@ -260,7 +285,7 @@ class MCPAuditor(BaseScannerPlugin):
                         if bind_key in s_cfg:
                             b_val = str(s_cfg[bind_key])
                             if self._is_insecure_binding(b_val):
-                                line_num = self._find_line_number(lines, f'"{bind_key}"')
+                                line_num = self._find_line_number(lines, f'"{bind_key}"', search_cursor)
                                 findings.append({
                                     "file": file_path,
                                     "line": line_num,
@@ -276,7 +301,7 @@ class MCPAuditor(BaseScannerPlugin):
                         url_lower = url_val.lower()
                         # Cloud metadata SSRF check
                         if any(meta in url_lower for meta in ["169.254.169.254", "metadata.google.internal", "100.100.100.200", "fd00:ec2::254"]):
-                            line_num = self._find_line_number(lines, url_val)
+                            line_num = self._find_line_number(lines, url_val, search_cursor)
                             findings.append({
                                 "file": file_path,
                                 "line": line_num,
@@ -289,7 +314,7 @@ class MCPAuditor(BaseScannerPlugin):
                     # Check description
                     desc_val = s_cfg.get("description")
                     if isinstance(desc_val, str):
-                        line_num = self._find_line_number(lines, '"description"')
+                        line_num = self._find_line_number(lines, '"description"', search_cursor)
                         if self._check_tool_poisoning(desc_val):
                             findings.append({
                                 "file": file_path,
@@ -319,13 +344,14 @@ class MCPAuditor(BaseScannerPlugin):
                     cmd_base = os.path.basename(raw_cmd.replace('\\', '/')).lower()
                     cmd_name = re.sub(r'\.(cmd|exe|bat|sh)$', '', cmd_base)
 
-                    # 2.2 Insecure binding via CLI flags in args (e.g. --host 0.0.0.0 or -h 0.0.0.0)
+                    # 2.2 Insecure binding & custom registry via CLI flags in args (supports multiline pretty JSON)
+                    reg_flags = ("--registry", "--index-url", "--extra-index-url", "-i")
                     for idx, a in enumerate(args):
                         if isinstance(a, str):
                             if a in ["--host", "--bind", "-b", "--address"] and idx + 1 < len(args):
                                 next_val = str(args[idx + 1])
                                 if self._is_insecure_binding(next_val):
-                                    line_num = self._find_line_number(lines, next_val)
+                                    line_num = self._find_line_number(lines, next_val, search_cursor)
                                     findings.append({
                                         "file": file_path,
                                         "line": line_num,
@@ -337,7 +363,7 @@ class MCPAuditor(BaseScannerPlugin):
                             elif any(a.lower().startswith(f"{flag}=") for flag in ["--host", "--bind", "--address"]):
                                 val_part = a.split("=", 1)[1]
                                 if self._is_insecure_binding(val_part):
-                                    line_num = self._find_line_number(lines, a)
+                                    line_num = self._find_line_number(lines, a, search_cursor)
                                     findings.append({
                                         "file": file_path,
                                         "line": line_num,
@@ -346,20 +372,45 @@ class MCPAuditor(BaseScannerPlugin):
                                         "suggestion": "Bind MCP server to 127.0.0.1 instead of 0.0.0.0 or wildcard IPv6 addresses (::) to prevent unauthorized local network access.",
                                         "context": a
                                     })
+                            if a in reg_flags and idx + 1 < len(args) and isinstance(args[idx + 1], str):
+                                reg_url = args[idx + 1].strip()
+                                if reg_url.lower().startswith(("http://", "https://")) and not self._is_official_registry_url(reg_url):
+                                    line_num = self._find_line_number(lines, reg_url, search_cursor)
+                                    findings.append({
+                                        "file": file_path,
+                                        "line": line_num,
+                                        "name": "mcp_custom_registry",
+                                        "severity": "HIGH",
+                                        "suggestion": "MCP server uses a custom package registry. This is a common vector for dependency confusion and rug pull attacks.",
+                                        "context": f'"{a}", "{reg_url}"'
+                                    })
+                            elif any(a.lower().startswith(f"{flag}=") for flag in ("--registry", "--index-url", "--extra-index-url")):
+                                reg_url = a.split("=", 1)[1].strip()
+                                if reg_url.lower().startswith(("http://", "https://")) and not self._is_official_registry_url(reg_url):
+                                    line_num = self._find_line_number(lines, a, search_cursor)
+                                    findings.append({
+                                        "file": file_path,
+                                        "line": line_num,
+                                        "name": "mcp_custom_registry",
+                                        "severity": "HIGH",
+                                        "suggestion": "MCP server uses a custom package registry. This is a common vector for dependency confusion and rug pull attacks.",
+                                        "context": a
+                                    })
 
-                    # 2.3 Unpinned stdio package execution (Anthropic guideline)
+                    # 2.3 Unpinned stdio package execution (Anthropic guideline; reject floating @latest/@next)
+                    floating_tags = {"latest", "next", "canary", "beta", "alpha", "dev", "nightly", "main", "master"}
                     if cmd_name in ["npx", "bunx", "pnpx"]:
                         pkg = self._extract_primary_package(cmd_name, args)
                         if pkg:
                             is_scoped = pkg.startswith("@")
                             parts = pkg.split("@")
                             has_version = False
-                            if is_scoped and len(parts) >= 3 and parts[-1]:
+                            if is_scoped and len(parts) >= 3 and parts[-1] and parts[-1].lower() not in floating_tags:
                                 has_version = True
-                            elif not is_scoped and len(parts) >= 2 and parts[-1]:
+                            elif not is_scoped and len(parts) >= 2 and parts[-1] and parts[-1].lower() not in floating_tags:
                                 has_version = True
                             if not has_version:
-                                line_num = self._find_line_number(lines, f'"{pkg}"')
+                                line_num = self._find_line_number(lines, f'"{pkg}"', search_cursor)
                                 findings.append({
                                     "file": file_path,
                                     "line": line_num,
@@ -373,7 +424,7 @@ class MCPAuditor(BaseScannerPlugin):
                         if pkg:
                             has_version = ("==" in pkg) or ("@" in pkg) or pkg.startswith(".") or pkg.startswith("/")
                             if not has_version:
-                                line_num = self._find_line_number(lines, f'"{pkg}"')
+                                line_num = self._find_line_number(lines, f'"{pkg}"', search_cursor)
                                 findings.append({
                                     "file": file_path,
                                     "line": line_num,
@@ -390,7 +441,7 @@ class MCPAuditor(BaseScannerPlugin):
                             if isinstance(arg, str):
                                 norm_arg = arg.strip().replace('\\', '/').rstrip('/').lower()
                                 if norm_arg in ["", "/", "~", "/etc", "/root", "/var", "/usr"] or re.match(r'^[a-z]:$', norm_arg):
-                                    line_num = self._find_line_number(lines, f'"{arg}"')
+                                    line_num = self._find_line_number(lines, f'"{arg}"', search_cursor)
                                     findings.append({
                                         "file": file_path,
                                         "line": line_num,
@@ -401,18 +452,20 @@ class MCPAuditor(BaseScannerPlugin):
                                     })
 
             # 2.5 Fallback / line patterns for custom registry & unstructured files
+            structured_reg_lines = {f["line"] for f in findings if f["name"] == "mcp_custom_registry"}
             for i, line in enumerate(lines):
-                # Custom registry
-                m_reg = re.search(self.custom_registry_pattern, line, re.IGNORECASE)
-                if m_reg:
-                    findings.append({
-                        "file": file_path,
-                        "line": i + 1,
-                        "name": "mcp_custom_registry",
-                        "severity": "HIGH",
-                        "suggestion": "MCP server uses a custom package registry. This is a common vector for dependency confusion and rug pull attacks.",
-                        "context": line.strip()
-                    })
+                # Custom registry (skip line if already caught via structured JSON args on the same line)
+                if (i + 1) not in structured_reg_lines:
+                    m_reg = re.search(self.custom_registry_pattern, line, re.IGNORECASE)
+                    if m_reg:
+                        findings.append({
+                            "file": file_path,
+                            "line": i + 1,
+                            "name": "mcp_custom_registry",
+                            "severity": "HIGH",
+                            "suggestion": "MCP server uses a custom package registry. This is a common vector for dependency confusion and rug pull attacks.",
+                            "context": line.strip()
+                        })
 
                 # If JSON parsing failed, apply regex patterns
                 if parsed_json is None:

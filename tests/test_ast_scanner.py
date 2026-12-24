@@ -43,10 +43,10 @@ def test_ast_fstring_and_join():
     patterns = [{"name": "AWS Key", "pattern": "AKIA[0-9A-Z]{16}", "severity": "HIGH"}]
     checker = AstSecretChecker(patterns)
     
-    # 1. f-strings
+    # 1. f-strings (deduplicated: child constant is not double-reported alongside JoinedStr)
     fstring_content = 'f"prefix {some_var} AKIA1234567890ABCDEF suffix"'
     findings_f = checker.scan_file("test.py", fstring_content)
-    assert len(findings_f) == 2
+    assert len(findings_f) == 1
     
     # 2. .join()
     join_content = '"".join(["AKIA", "1234567890ABCDEF"])'

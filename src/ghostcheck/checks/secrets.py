@@ -138,14 +138,15 @@ class SecretScanner(BaseScannerPlugin):
             '.md', '.json', '.txt', '.log', '.yaml', '.yml', '.py', '.js', '.ts',
             '.tsx', '.jsx', '.sh', '.bash', '.ps1', '.go', '.java', '.kt', '.dart',
             '.env', '.toml', '.tf', '.tfvars', '.ini', '.cfg', '.conf', '.properties',
-            '.rs', '.rb', '.php', '.cs', '.swift', '.vue', '.svelte', '.htm', '.html'
+            '.rs', '.rb', '.php', '.cs', '.swift', '.vue', '.svelte', '.htm', '.html',
+            '.pem', '.key', '.npmrc', '.pypirc', '.netrc'
         ]
         for file_path in files:
-            filename = file_path.replace('\\', '/').split('/')[-1]
+            filename = file_path.replace('\\', '/').split('/')[-1].lower()
             if any(filename.endswith(ext) for ext in allowed_exts) or '.env' in filename:
                 try:
                     with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
+                        content = f.read(10 * 1024 * 1024)
                     findings.extend(self.scan_file(file_path, content))
                 except Exception as e:
                     logger.debug("SecretScanner error on %s: %s", file_path, e)
@@ -222,7 +223,7 @@ class SecretScanner(BaseScannerPlugin):
                     final_severity = self._adjust_severity(p['severity'], severity_modifier)
                     masked = _mask_token(val)
 
-                    findings.append({
+                    fnd_entry = {
                         "file": file_path,
                         "line": i + 1,
                         "pattern_name": p['name'],
@@ -231,7 +232,10 @@ class SecretScanner(BaseScannerPlugin):
                         "context": masked_context,
                         "_raw_value": secret_val, # Private field for verification only, skipped by reporters
                         "suggestion": p.get('remediation', "Rotate or revoke this secret immediately.")
-                    })
+                    }
+                    if severity_modifier != 0:
+                        fnd_entry["_path_adjusted"] = True
+                    findings.append(fnd_entry)
         return findings
 
     def _get_severity_modifier(self, file_path):

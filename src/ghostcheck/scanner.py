@@ -49,7 +49,7 @@ from . import __version__
 class Scanner:
     MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
-    def __init__(self, root_path, ignore_enabled=True, offline=False, config=None, baseline_path=None, version=None, enabled_checks=None):
+    def __init__(self, root_path, ignore_enabled=True, offline=False, config=None, baseline_path=None, version=None, enabled_checks=None, load_baseline=True):
         self.version = version or __version__
         # Normalize and store absolute path for boundary checks
         # AC-H3: 使用 realpath 以確保符號連結下的一致性
@@ -69,30 +69,26 @@ class Scanner:
             curr = parent
         self.ignore_enabled = ignore_enabled
         self.offline = offline
-        self.enabled_checks = enabled_checks
+        self.enabled_checks = list(enabled_checks) if enabled_checks is not None else None
         if enabled_checks is not None:
             if config is None:
-                config = {"enabled_checks": enabled_checks}
+                config = {"enabled_checks": list(enabled_checks)}
             elif isinstance(config, dict):
                 config = dict(config)
-                config["enabled_checks"] = enabled_checks
-            elif hasattr(config, "config") and isinstance(config.config, dict):
-                config.config["enabled_checks"] = enabled_checks
-            else:
-                config = {"enabled_checks": enabled_checks}
+                config["enabled_checks"] = list(enabled_checks)
         self.config = config
         # Load baseline: prefer explicit path, fallback to .ghostcheckbaseline or .ghostcheck-baseline.json in root
-        if not baseline_path:
+        if load_baseline and not baseline_path:
             for candidate in ('.ghostcheckbaseline', '.ghostcheck-baseline.json'):
                 auto_baseline = os.path.join(self.project_root, candidate)
                 if os.path.exists(auto_baseline):
                     baseline_path = auto_baseline
                     break
                 
-        self.baseline_path = baseline_path
+        self.baseline_path = baseline_path if load_baseline else None
         self.baseline_findings = set()
         
-        if baseline_path and os.path.exists(baseline_path):
+        if load_baseline and baseline_path and os.path.exists(baseline_path):
             try:
                 with open(baseline_path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
@@ -114,8 +110,8 @@ class Scanner:
         if preset_name:
             self.active_preset = self.preset_manager.get_preset(preset_name)
         else:
-            # Auto-detect if no preset specified
-            detected = self.preset_manager.detect_preset(self.root_path)
+            # Auto-detect from project_root (works even when root_path is a single file)
+            detected = self.preset_manager.detect_preset(self.project_root)
             if detected != "generic":
                 self.active_preset = self.preset_manager.get_preset(detected)
 
@@ -184,7 +180,10 @@ class Scanner:
                 if 'ignore_matcher' in sig.parameters: kwargs['ignore_matcher'] = self.ignore_matcher
                 if 'config' in sig.parameters: kwargs['config'] = self.config
                 
-                self.scanners.append(cls(**kwargs))
+                plugin_instance = cls(**kwargs)
+                if hasattr(plugin_instance, 'skip_git_in_file_scan'):
+                    plugin_instance.skip_git_in_file_scan = True
+                self.scanners.append(plugin_instance)
             except Exception as e:
                 if os.getenv("GHOSTCHECK_DEBUG") == "1":
                     print(f"[DEBUG] Error instantiating plugin {name}: {e}")
@@ -211,11 +210,11 @@ class Scanner:
         if not file_path or not isinstance(file_path, str):
             return False
         try:
-            abs_path = os.path.normpath(os.path.realpath(file_path))
-            root_abs = os.path.normpath(os.path.realpath(self.root_path))
+            abs_path = os.path.normcase(os.path.normpath(os.path.realpath(file_path)))
+            root_abs = os.path.normcase(os.path.normpath(os.path.realpath(self.root_path)))
             
             # If root_abs points to a file, use its directory for verification
-            if not os.path.isdir(root_abs):
+            if not os.path.isdir(os.path.realpath(self.root_path)):
                 root_abs = os.path.dirname(root_abs)
                 
             return os.path.commonpath([root_abs, abs_path]) == root_abs
@@ -268,203 +267,160 @@ class Scanner:
                     dirs[:] = [d for d in dirs if not self.ignore_matcher.is_ignored(os.path.join(root, d))]
                 yield root, files
 
+    def _run_plugins_safely(self, plugins, file_path):
+        """Runs matching plugins on a validated non-binary file with size and exception isolation."""
+        if not self._is_safe_path(file_path):
+            return []
+        if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
+            return []
+        try:
+            file_size = os.path.getsize(file_path)
+        except OSError:
+            file_size = 0
+        oversized_hard_cap = self.MAX_FILE_SIZE * 5  # 50 MB hard OOM guard for raw-disk plugins
+        # Skip binary files for text-only plugins while preserving large-file truncation scanning
+        is_readable_text = self._read_file_safe(file_path) is not None
+        out = []
+        for plugin in plugins:
+            if not is_readable_text and not getattr(plugin, 'supports_binary', False):
+                continue
+            if file_size > oversized_hard_cap and not getattr(plugin, 'supports_binary', False):
+                logger.debug("Skipping plugin %s on oversized file %s (%d bytes)", getattr(plugin, 'name', 'unknown'), file_path, file_size)
+                continue
+            try:
+                res = plugin.scan([file_path], self.config)
+                if res:
+                    out.extend(res)
+            except Exception as e:
+                logger.debug("Plugin %s failed on %s: %s", getattr(plugin, 'name', 'unknown'), file_path, e)
+        return out
+
     def scan_dependencies(self, limit_files=None):
         findings = []
-        plugin = next((p for p in self.scanners if "hallucination" in getattr(p, 'name', '').lower()), None)
-        if not plugin: return []
+        plugins = [p for p in self.scanners if "hallucination" in getattr(p, 'name', '').lower()]
+        if not plugins: return []
         for root, files in self._iter_files(limit_files):
             for file in files:
                 if file in ['requirements.txt', 'package.json']:
-                    file_path = os.path.join(root, file)
-                    if not self._is_safe_path(file_path):
-                        continue
-                    if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
-                        continue
-                    findings.extend(plugin.scan([file_path], self.config))
+                    findings.extend(self._run_plugins_safely(plugins, os.path.join(root, file)))
         return self._post_process(findings)
 
     def scan_secrets(self, limit_files=None):
         findings = []
-        plugins = [p for p in self.scanners if any(x in getattr(p, 'name', '').lower() for x in ['secret', 'envscanner', 'ast'])]
+        plugins = [p for p in self.scanners if any(x in getattr(p, 'name', '').lower() for x in ['secret', 'envscanner', 'ast', 'entropy'])]
         for root, files in self._iter_files(limit_files):
             for file in files:
-                file_path = os.path.join(root, file)
-                if not self._is_safe_path(file_path):
-                    continue
-                if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
-                    continue
-                for plugin in plugins:
-                    findings.extend(plugin.scan([file_path], self.config))
+                findings.extend(self._run_plugins_safely(plugins, os.path.join(root, file)))
         return self._post_process(findings)
 
     def scan_rules(self, limit_files=None):
         findings = []
-        plugin = next((p for p in self.scanners if "rules" in getattr(p, 'name', '').lower() and "firebase" not in getattr(p, 'name', '').lower()), None)
-        if not plugin: return []
+        plugins = [p for p in self.scanners if "rules" in getattr(p, 'name', '').lower() and "firebase" not in getattr(p, 'name', '').lower()]
+        if not plugins: return []
         for root, files in self._iter_files(limit_files):
             for file in files:
-                file_path = os.path.join(root, file)
-                if not self._is_safe_path(file_path):
-                    continue
-                if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
-                    continue
-                findings.extend(plugin.scan([file_path], self.config))
+                findings.extend(self._run_plugins_safely(plugins, os.path.join(root, file)))
         return self._post_process(findings)
 
     def scan_docker(self, limit_files=None):
         findings = []
-        plugin = next((p for p in self.scanners if "docker" in getattr(p, 'name', '').lower()), None)
-        if not plugin: return []
+        plugins = [p for p in self.scanners if "docker" in getattr(p, 'name', '').lower()]
+        if not plugins: return []
         for root, files in self._iter_files(limit_files):
             for file in files:
-                file_path = os.path.join(root, file)
-                if not self._is_safe_path(file_path):
-                    continue
-                if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
-                    continue
-                findings.extend(plugin.scan([file_path], self.config))
+                findings.extend(self._run_plugins_safely(plugins, os.path.join(root, file)))
         return self._post_process(findings)
 
     def scan_iac(self, limit_files=None):
         findings = []
-        plugin = next((p for p in self.scanners if "iac" in getattr(p, 'name', '').lower()), None)
-        if not plugin: return []
+        plugins = [p for p in self.scanners if "iac" in getattr(p, 'name', '').lower()]
+        if not plugins: return []
         for root, files in self._iter_files(limit_files):
             for file in files:
-                file_path = os.path.join(root, file)
-                if not self._is_safe_path(file_path):
-                    continue
-                if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
-                    continue
-                findings.extend(plugin.scan([file_path], self.config))
+                findings.extend(self._run_plugins_safely(plugins, os.path.join(root, file)))
         return self._post_process(findings)
 
 
     def scan_ci(self, limit_files=None):
         findings = []
-        plugin = next((p for p in self.scanners if "ci" in getattr(p, 'name', '').lower() and "supply" not in getattr(p, 'name', '').lower() and "logic" not in getattr(p, 'name', '').lower()), None)
-        if not plugin: return []
+        plugins = [p for p in self.scanners if getattr(p, 'name', '').lower() in ("ciauditor", "ci_auditor")]
+        if not plugins: return []
         for root, files in self._iter_files(limit_files):
             for file in files:
-                file_path = os.path.join(root, file)
-                if not self._is_safe_path(file_path):
-                    continue
-                if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
-                    continue
-                findings.extend(plugin.scan([file_path], self.config))
+                findings.extend(self._run_plugins_safely(plugins, os.path.join(root, file)))
         return self._post_process(findings)
 
     def scan_firebase(self, limit_files=None):
         findings = []
-        plugin = next((p for p in self.scanners if "firebase" in getattr(p, 'name', '').lower()), None)
-        if not plugin: return []
+        plugins = [p for p in self.scanners if "firebase" in getattr(p, 'name', '').lower()]
+        if not plugins: return []
         for root, files in self._iter_files(limit_files):
             for file in files:
-                file_path = os.path.join(root, file)
-                if not self._is_safe_path(file_path):
-                    continue
-                if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
-                    continue
-                findings.extend(plugin.scan([file_path], self.config))
+                findings.extend(self._run_plugins_safely(plugins, os.path.join(root, file)))
         return self._post_process(findings)
 
     def scan_mcp(self, limit_files=None):
         findings = []
-        plugin = next((p for p in self.scanners if "mcp" in getattr(p, 'name', '').lower()), None)
-        if not plugin: return []
+        plugins = [p for p in self.scanners if "mcp" in getattr(p, 'name', '').lower()]
+        if not plugins: return []
         for root, files in self._iter_files(limit_files):
             for file in files:
-                file_path = os.path.join(root, file)
-                if not self._is_safe_path(file_path):
-                    continue
-                if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
-                    continue
-                findings.extend(plugin.scan([file_path], self.config))
+                findings.extend(self._run_plugins_safely(plugins, os.path.join(root, file)))
         return self._post_process(findings)
 
     def scan_agency(self, limit_files=None):
         findings = []
-        plugin = next((p for p in self.scanners if "agency" in getattr(p, 'name', '').lower()), None)
-        if not plugin: return []
+        plugins = [p for p in self.scanners if "agency" in getattr(p, 'name', '').lower()]
+        if not plugins: return []
         for root, files in self._iter_files(limit_files):
             for file in files:
-                file_path = os.path.join(root, file)
-                if not self._is_safe_path(file_path):
-                    continue
-                if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
-                    continue
-                findings.extend(plugin.scan([file_path], self.config))
+                findings.extend(self._run_plugins_safely(plugins, os.path.join(root, file)))
         return self._post_process(findings)
 
     def scan_vulnerabilities(self, limit_files=None):
         findings = []
-        plugin = next((p for p in self.scanners if "vuln" in getattr(p, 'name', '').lower()), None)
-        if not plugin: return []
+        plugins = [p for p in self.scanners if "vuln" in getattr(p, 'name', '').lower()]
+        if not plugins: return []
         for root, files in self._iter_files(limit_files):
             for file in files:
                 if file in ['requirements.txt', 'package.json']:
-                    file_path = os.path.join(root, file)
-                    if not self._is_safe_path(file_path):
-                        continue
-                    if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
-                        continue
-                    findings.extend(plugin.scan([file_path], self.config))
+                    findings.extend(self._run_plugins_safely(plugins, os.path.join(root, file)))
         return self._post_process(findings)
 
     def scan_mobile(self, limit_files=None):
         findings = []
-        plugin = next((p for p in self.scanners if "mobile" in getattr(p, 'name', '').lower()), None)
-        if not plugin: return []
+        plugins = [p for p in self.scanners if "mobile" in getattr(p, 'name', '').lower()]
+        if not plugins: return []
         for root, files in self._iter_files(limit_files):
             for file in files:
-                file_path = os.path.join(root, file)
-                if not self._is_safe_path(file_path):
-                    continue
-                if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
-                    continue
-                findings.extend(plugin.scan([file_path], self.config))
+                findings.extend(self._run_plugins_safely(plugins, os.path.join(root, file)))
         return self._post_process(findings)
 
     def scan_api(self, limit_files=None):
         findings = []
-        plugin = next((p for p in self.scanners if "api" in getattr(p, 'name', '').lower()), None)
-        if not plugin: return []
+        plugins = [p for p in self.scanners if "api" in getattr(p, 'name', '').lower()]
+        if not plugins: return []
         for root, files in self._iter_files(limit_files):
             for file in files:
-                file_path = os.path.join(root, file)
-                if not self._is_safe_path(file_path):
-                    continue
-                if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
-                    continue
-                findings.extend(plugin.scan([file_path], self.config))
+                findings.extend(self._run_plugins_safely(plugins, os.path.join(root, file)))
         return self._post_process(findings)
 
     def scan_entropy(self, limit_files=None):
         findings = []
-        plugin = next((p for p in self.scanners if "entropy" in getattr(p, 'name', '').lower()), None)
-        if not plugin: return []
+        plugins = [p for p in self.scanners if "entropy" in getattr(p, 'name', '').lower()]
+        if not plugins: return []
         for root, files in self._iter_files(limit_files):
             for file in files:
-                file_path = os.path.join(root, file)
-                if not self._is_safe_path(file_path):
-                    continue
-                if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
-                    continue
-                findings.extend(plugin.scan([file_path], self.config))
+                findings.extend(self._run_plugins_safely(plugins, os.path.join(root, file)))
         return self._post_process(findings)
 
     def scan_ai_supply_chain(self, limit_files=None):
         findings = []
-        plugin = next((p for p in self.scanners if "supplychain" in getattr(p, 'name', '').lower() or "ai_supply" in getattr(p, 'name', '').lower()), None)
-        if not plugin: return []
+        plugins = [p for p in self.scanners if "supplychain" in getattr(p, 'name', '').lower() or "ai_supply" in getattr(p, 'name', '').lower()]
+        if not plugins: return []
         for root, files in self._iter_files(limit_files):
             for file in files:
-                file_path = os.path.join(root, file)
-                if not self._is_safe_path(file_path):
-                    continue
-                if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
-                    continue
-                findings.extend(plugin.scan([file_path], self.config))
+                findings.extend(self._run_plugins_safely(plugins, os.path.join(root, file)))
         return self._post_process(findings)
 
 
@@ -562,18 +518,28 @@ class Scanner:
 
     def _get_cache_meta(self) -> dict:
         preset_info = self.config.get("preset", "none") if self.config and hasattr(self.config, "get") else "none"
-        checks = self.config.get("enabled_checks", []) if self.config and hasattr(self.config, "get") else []
+        active_preset_name = self.active_preset.get("name", "none") if isinstance(self.active_preset, dict) else "none"
+        checks = self.enabled_checks if self.enabled_checks is not None else (
+            self.config.get("enabled_checks", []) if self.config and hasattr(self.config, "get") else []
+        )
+        explicit_checks = bool(self.enabled_checks is not None or getattr(self.config, "_explicit_enabled_checks", False))
         disabled = self.config.get("disabled_rules", []) if self.config and hasattr(self.config, "get") else []
         excludes = self.config.get("exclude_patterns", []) if self.config and hasattr(self.config, "get") else []
+        custom_patterns = self.config.get("custom_patterns", []) if self.config and hasattr(self.config, "get") else []
+        load_local = bool(self.config.get("load_local_plugins", False)) if self.config and hasattr(self.config, "get") else False
         validate_secrets = bool(self.config.get("validate_secrets", False)) if self.config and hasattr(self.config, "get") else False
         return {
             "version": str(getattr(self, "version", __version__)),
             "offline": bool(getattr(self, "offline", False)),
             "validate_secrets": bool(not getattr(self, "offline", False) and validate_secrets),
             "preset": preset_info,
+            "active_preset": active_preset_name,
+            "explicit_checks": explicit_checks,
             "checks": list(checks) if isinstance(checks, (list, tuple)) else [],
             "disabled_rules": sorted(str(r).strip().lower() for r in disabled if r) if isinstance(disabled, (list, tuple)) else [],
             "exclude_patterns": sorted(str(p).strip() for p in excludes if p) if isinstance(excludes, (list, tuple)) else [],
+            "custom_patterns": custom_patterns if isinstance(custom_patterns, list) else [],
+            "load_local_plugins": load_local,
         }
 
     def _load_results_cache(self) -> dict:
@@ -616,9 +582,16 @@ class Scanner:
             integrity_hash = hashlib.sha256((json.dumps(cache_to_save, sort_keys=True, separators=(',', ':')) + json.dumps(meta, sort_keys=True)).encode()).hexdigest()
             cache_to_save['integrity'] = integrity_hash
             tmp_cache_file = self.results_cache_file + f".tmp.{os.getpid()}.{threading.get_ident()}"
-            with open(tmp_cache_file, 'w', encoding='utf-8') as f:
-                json.dump(cache_to_save, f, separators=(',', ':'))
-            os.replace(tmp_cache_file, self.results_cache_file)
+            try:
+                with open(tmp_cache_file, 'w', encoding='utf-8') as f:
+                    json.dump(cache_to_save, f, separators=(',', ':'))
+                os.replace(tmp_cache_file, self.results_cache_file)
+            finally:
+                if os.path.exists(tmp_cache_file):
+                    try:
+                        os.unlink(tmp_cache_file)
+                    except OSError:
+                        pass
         except Exception as e:
             logger.debug(f"Failed to save results cache: {e}")
 
@@ -706,54 +679,18 @@ class Scanner:
 
 
 
-    def _process_single_file(self, file_path):
-        """Processes a single file through all relevant scanners."""
-        findings = []
-        filename = os.path.basename(file_path)
-        path_lower = file_path.replace('\\', '/').lower()
-        
-        # Determine enabled modules for this scan
+    def _is_plugin_allowed(self, plugin):
         if self.active_preset and 'scan_modules' in self.active_preset:
             enabled_modules = self.active_preset['scan_modules']
         else:
-            # All modules enabled by default
             enabled_modules = [
                 "hallucination", "secrets", "env", "rules", "docker", 
                 "iac", "ci_cd", "mobile", "api", "mcp", "supply_chain", 
                 "logic", "privilege", "shadow_ai", "entropy", "vuln", "tamper",
                 "context_inflation", "data_exfiltration", "killswitch",
                 "lethal_trifecta", "silent_install", "prompt_template", "ai_marker",
-                "rag_memory", "multimodal_polyglot", "env_egress"
+                "rag_memory", "multimodal_polyglot", "env_egress", "firebase", "agency"
             ]
-        
-        if os.environ.get("GHOSTCHECK_DEBUG") == "1":
-            # Extra logs if needed later
-            pass
-
-        def _plugin_allowed(plugin):
-            default_enabled = ["hallucination", "secrets", "rules", "docker"]
-            enabled_checks = self.config.get("enabled_checks", []) if self.config else []
-            is_explicit = self.enabled_checks is not None
-            if enabled_checks and (is_explicit or set(enabled_checks) != set(default_enabled)):
-                pname_lower = getattr(plugin, 'name', '').lower()
-                matched_cfg = False
-                for c in checks_iter(enabled_checks):
-                    if c in pname_lower:
-                        matched_cfg = True
-                        break
-                if not matched_cfg:
-                    return False
-
-            if enabled_modules:
-                pname_lower = getattr(plugin, 'name', '').lower()
-                matched_mod = False
-                for m in checks_iter(enabled_modules):
-                    if m in pname_lower:
-                        matched_mod = True
-                        break
-                if not matched_mod:
-                    return False
-            return True
 
         def checks_iter(items):
             for item in items:
@@ -773,11 +710,47 @@ class Scanner:
                 elif norm == "privilege":
                     yield "privilege"
                     yield "agencyauditor"
+                elif norm == "agency":
+                    yield "agencyauditor"
                 else:
                     clean = norm.replace("secrets", "secret").replace("supply_chain", "supplychain").replace("shadow_ai", "shadowai")
                     yield clean
                     if clean != item and clean != norm:
                         yield norm
+
+        default_enabled = ["hallucination", "secrets", "rules", "docker"]
+        enabled_checks = self.enabled_checks if self.enabled_checks is not None else (
+            self.config.get("enabled_checks", []) if self.config else []
+        )
+        is_explicit = (
+            self.enabled_checks is not None
+            or bool(getattr(self.config, "_explicit_enabled_checks", False))
+        )
+        if enabled_checks and (is_explicit or set(enabled_checks) != set(default_enabled)):
+            pname_lower = getattr(plugin, 'name', '').lower()
+            matched_cfg = False
+            for c in checks_iter(enabled_checks):
+                if c in pname_lower:
+                    matched_cfg = True
+                    break
+            if not matched_cfg:
+                return False
+
+        if enabled_modules:
+            pname_lower = getattr(plugin, 'name', '').lower()
+            matched_mod = False
+            for m in checks_iter(enabled_modules):
+                if m in pname_lower:
+                    matched_mod = True
+                    break
+            if not matched_mod:
+                return False
+        return True
+
+    def _process_single_file(self, file_path):
+        """Processes a single file through all relevant scanners."""
+        findings = []
+        filename = os.path.basename(file_path)
 
         content = self._read_file_safe(file_path)
         if not content:
@@ -785,7 +758,7 @@ class Scanner:
                 for plugin in self.scanners:
                     if not getattr(plugin, 'supports_binary', False):
                         continue
-                    if not _plugin_allowed(plugin):
+                    if not self._is_plugin_allowed(plugin):
                         continue
                     try:
                         plugin_findings = plugin.scan([file_path], self.config)
@@ -809,19 +782,27 @@ class Scanner:
             if os.getenv("GHOSTCHECK_DEBUG") == "1":
                 print(f"[DEBUG] Truncated extremely long lines in {filename} to prevent DoS.")
 
+        # Guard against extreme multi-hundred-MB text files before dispatching unbounded plugins
+        try:
+            file_size = os.path.getsize(file_path)
+        except OSError:
+            file_size = 0
+        oversized_hard_cap = self.MAX_FILE_SIZE * 5  # 50 MB hard OOM guard for raw-disk plugins
+
         # Run dynamic plugins
         for plugin in self.scanners:
-            if not _plugin_allowed(plugin):
+            if not self._is_plugin_allowed(plugin):
+                continue
+            if file_size > oversized_hard_cap:
+                logger.debug("Skipping plugin %s on oversized file %s (%d bytes)", getattr(plugin, 'name', 'unknown'), file_path, file_size)
                 continue
             
             try:
-                # Plugins read the file themselves now.
                 plugin_findings = plugin.scan([file_path], self.config)
                 if plugin_findings:
                     findings.extend(plugin_findings)
             except Exception as e:
-                if os.getenv("GHOSTCHECK_DEBUG") == "1":
-                    print(f"[DEBUG] Error running plugin {getattr(plugin, 'name', 'unknown')} on {file_path}: {e}")
+                logger.debug(f"Error running plugin {getattr(plugin, 'name', 'unknown')} on {file_path}: {e}")
 
         # Run user/workspace custom plugins loaded via PluginLoader
         if getattr(self, 'plugin_loader', None) and getattr(self.plugin_loader, 'plugins', None):
@@ -849,14 +830,14 @@ class Scanner:
                 return v
         if any(x in fnd_lower for x in ['prompt_injection', 'context_inflation', 'tool_poisoning', 'jailbreak', 'jinja', 'delimiter', 'placeholder']):
             return "LLM01: Prompt Injection"
-        if any(x in fnd_lower for x in ['secret', 'api key', 'api_key', 'token', 'password', 'credential', 'private key', 'leakage', 'exfiltration', 'insecure_binding', 'broad_root_mount', 'sensitive']):
-            return "LLM02: Sensitive Information Disclosure"
-        if any(x in fnd_lower for x in ['supply_chain', 'unpinned', 'package_install', 'custom_registry', 'cve_', 'untrusted_source', 'provenance']):
-            return "LLM03: Supply Chain Vulnerabilities"
-        if any(x in fnd_lower for x in ['kill-switch', 'kill_switch', 'trifecta', 'privilege', 'agency', 'destructive', 'hitl', 'human-in-the-loop', 'human_in_the_loop', 'unconstrained_llm']):
+        if any(x in fnd_lower for x in ['kill-switch', 'kill_switch', 'trifecta', 'privilege', 'agency', 'destructive', 'hitl', 'human-in-the-loop', 'human_in_the_loop', 'unconstrained_llm', 'github_token_', 'github_pr_target', 'mcp_root_mount', 'mcp_elevated_execution']):
             return "LLM06: Excessive Agency"
         if any(x in fnd_lower for x in ['hallucinat', 'not_found']) or ('package' in fnd and 'registry' in fnd):
             return "LLM09: Misinformation (Hallucination)"
+        if any(x in fnd_lower for x in ['secret', 'api key', 'api_key', 'token', 'password', 'credential', 'creds', 'private key', 'access key', 'connection string', 'webhook', 'service account', 'leakage', 'leaky', 'exfiltration', 'insecure_binding', 'broad_root_mount', 'sensitive', 'unignored environment']):
+            return "LLM02: Sensitive Information Disclosure"
+        if any(x in fnd_lower for x in ['supply_chain', 'unpinned', 'package_install', 'custom_registry', 'cve_', 'untrusted_source', 'provenance', 'shadow_ai', 'unauthorized_ai', 'local_llm']):
+            return "LLM03: Supply Chain Vulnerabilities"
         return "N/A"
 
     def _post_process(self, raw_findings):
@@ -905,7 +886,11 @@ class Scanner:
             # Usability: Deduplicate duplicate warnings from different checkers on the same line
             fnd_id = str(self._get_fnd_id(fnd))
             raw_val = str(fnd.get('_raw_value') or fnd.get('value_preview', ''))
-            dup_fp = (raw_file_str, line, fnd_id, raw_val)
+            # Preserve distinct repo-level findings (e.g. multiple ai_unreviewed_commit entries with file="" & line=0)
+            if not file_path and line == 0:
+                dup_fp = (raw_file_str, line, fnd_id, str(fnd.get('context', '')))
+            else:
+                dup_fp = (raw_file_str, line, fnd_id, raw_val)
             if dup_fp in seen_findings:
                 continue
             seen_findings.add(dup_fp)
@@ -1073,7 +1058,8 @@ class Scanner:
         adjusted = self.severity_engine.adjust_findings(filtered)
         for fnd in adjusted:
             if isinstance(fnd, dict):
-                fnd.pop('_raw_value', None)
+                for priv_key in [k for k in list(fnd.keys()) if str(k).startswith('_')]:
+                    fnd.pop(priv_key, None)
         return adjusted
 
     def scan(self, limit_files=None):
@@ -1082,6 +1068,7 @@ class Scanner:
         all_files = []
         cached_results = []
         files_to_scan = []
+        bypass_cache_for_validation = bool(getattr(self, 'secret_validator', None) and self.secret_validator.enabled)
 
         for root, files in self._iter_files(limit_files):
             for file in files:
@@ -1096,9 +1083,9 @@ class Scanner:
                         sys.stderr.write(f"Warning: Target path '{rel_path}' is ignored in .ghostcheckignore. Use --no-ignore to force scan.\n")
                     continue
                 
-                # Check cache
+                # Check cache (bypass when validate_secrets is active so _raw_value is available)
                 fp = self._get_file_fingerprint(file_path)
-                if fp in self.results_cache:
+                if not bypass_cache_for_validation and fp in self.results_cache:
                     self.cache_hits += 1
                     if os.getenv("GHOSTCHECK_DEBUG") == "1":
                         print(f"[DEBUG] Cache hit for {file_path}")
@@ -1109,7 +1096,6 @@ class Scanner:
                 all_files.append(file_path)
 
         raw_findings = list(cached_results)
-        new_scan_cache = {}
 
         # Optimization: Use max_workers based on CPU count for I/O + Regex heavy tasks
         if files_to_scan:
@@ -1167,6 +1153,17 @@ class Scanner:
             
             # Save cache after new scans
             self._save_results_cache()
+
+        # Repo-level git history audit (decoupled from per-file cache)
+        if limit_files is None:
+            for plugin in self.scanners:
+                if hasattr(plugin, 'scan_git_history') and self._is_plugin_allowed(plugin):
+                    try:
+                        git_findings = plugin.scan_git_history()
+                        if git_findings:
+                            raw_findings.extend(git_findings)
+                    except Exception as e:
+                        logger.debug("Repo-level git history scan failed for %s: %s", getattr(plugin, 'name', 'unknown'), e)
         
         # v0.6.0: Inline suppression and Baseline filter
         return self._post_process(raw_findings)

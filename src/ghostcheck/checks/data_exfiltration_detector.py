@@ -416,8 +416,10 @@ class PythonDataExfiltrationVisitor(ast.NodeVisitor):
         path = path.lower()
         normalized = path.replace('\\', '/')
         parts = normalized.split('/')
-        sensitive_parts = ['.env', '.ssh', '.aws', 'id_rsa', 'credentials', 'passwd', 'shadow', 'sam']
+        sensitive_parts = ['.env', '.ssh', '.aws', 'id_rsa', 'credentials', 'passwd', 'shadow']
         for p in parts:
+            if p == 'sam' and ('config/sam' in normalized or 'system32' in normalized or normalized == 'sam'):
+                return True
             if any(s in p for s in sensitive_parts):
                 if any(x in p for x in ['.example', '.template', '.dist', '.pub']):
                     continue
@@ -1239,8 +1241,10 @@ class JsDataExfiltrationVisitor:
         path = path.lower()
         normalized = path.replace('\\', '/')
         parts = normalized.split('/')
-        sensitive_parts = ['.env', '.ssh', '.aws', 'id_rsa', 'credentials']
+        sensitive_parts = ['.env', '.ssh', '.aws', 'id_rsa', 'credentials', 'passwd', 'shadow']
         for p in parts:
+            if p == 'sam' and ('config/sam' in normalized or 'system32' in normalized or normalized == 'sam'):
+                return True
             if any(s in p for s in sensitive_parts):
                 if any(x in p for x in ['.example', '.template', '.dist', '.pub']):
                     continue
@@ -1805,8 +1809,10 @@ class DataExfiltrationDetector(BaseScannerPlugin):
         path = path.lower()
         normalized = path.replace('\\', '/')
         parts = normalized.split('/')
-        sensitive_parts = ['.env', '.ssh', '.aws', 'id_rsa', 'credentials']
+        sensitive_parts = ['.env', '.ssh', '.aws', 'id_rsa', 'credentials', 'passwd', 'shadow']
         for p in parts:
+            if p == 'sam' and ('config/sam' in normalized or 'system32' in normalized or normalized == 'sam'):
+                return True
             if any(s in p for s in sensitive_parts):
                 if any(x in p for x in ['.example', '.template', '.dist', '.pub']):
                     continue
@@ -1886,13 +1892,14 @@ class DataExfiltrationDetector(BaseScannerPlugin):
                         args_content = content[open_paren_idx + 1 :]
 
             if args_content:
-                is_ssrf = is_metadata_ip_or_host(args_content) or any(v in args_content for v in metadata_vars)
                 non_literal_args = _strip_quoted_literals(args_content)
+                arg_identifiers = set(re.findall(r'\b[A-Za-z_][A-Za-z0-9_]*\b', non_literal_args))
+                is_ssrf = is_metadata_ip_or_host(args_content) or bool(arg_identifiers & metadata_vars)
                 has_leak = (
                     is_ssrf
                     or any(x in args_content for x in ['os.environ', 'process.env', 'os.getenv', 'environ.get'])
-                    or any(v in args_content for v in tainted_vars)
-                    or any(self._is_sensitive_name(token) for token in re.split(r'\W+', non_literal_args))
+                    or bool(arg_identifiers & tainted_vars)
+                    or any(self._is_sensitive_name(token) for token in arg_identifiers)
                     or has_high_entropy_token(args_content)
                     or bool(INLINE_SECRET_RE.search(args_content))
                 )

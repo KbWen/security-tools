@@ -2,12 +2,12 @@
 
 # 👻 GhostCheck
 
-**為 AI 寫 code 時代量身打造的超輕量、零依賴、極速安全防禦小工具。**
+**為 AI 寫 code 時代量身打造的超輕量、極簡依賴、極速安全防禦小工具。**
 
-[![Version](https://img.shields.io/badge/version-1.3.4-blue.svg?style=flat-square)](https://github.com/KbWen/security-tools)
+[![Version](https://img.shields.io/badge/version-1.3.5-blue.svg?style=flat-square)](https://github.com/KbWen/security-tools)
 [![Python](https://img.shields.io/badge/python-3.9+-yellow.svg?style=flat-square)](https://www.python.org/)
 [![授權: MIT](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
-[![測試狀態](https://img.shields.io/badge/tests-623%20passed-brightgreen.svg?style=flat-square)](LICENSE)
+[![測試狀態](https://img.shields.io/badge/tests-670%20passed-brightgreen.svg?style=flat-square)](https://github.com/KbWen/security-tools/actions/workflows/ci.yml)
 
 *在 AI Agent 產出的程式碼送進 CI/CD 被主管電爆之前，幫你精準抓出高風險漏洞、惡意指令與 AI 瞎掰的「幻覺」套件，再也不怕寫 code 寫到裸奔！*
 
@@ -21,7 +21,7 @@
 
 現在寫 code 誰不用 AI？雖然 AI Agent 寫起 code 來飛快，但常常也是「一本正經地胡說八道」，甚至悄悄挖個大坑等你踩雷。傳統的安全掃描工具 (SAST) 根本看不懂 AI 時代的「指令注入」或「套件幻覺」，於是 **GhostCheck** 就誕生了！
 
-我們不搞繁複的安裝，主打一個**「零依賴、超輕量、極速掃描」**。它就像是你在 AI 開發時代的最佳安全防護網（Safety Net），在程式碼被 commit 或是 push 之前幫你做最後把關，讓你既能享受 AI 的光速開發，又不用擔心隔天伺服器被駭、後台直接拋出 Exception！
+我們不搞繁複的安裝，主打一個**「極簡依賴、超輕量、極速掃描」**。它就像是你在 AI 開發時代的最佳安全防護網（Safety Net），在程式碼被 commit 或是 push 之前幫你做最後把關，讓你既能享受 AI 的光速開發，又不用擔心隔天伺服器被駭、後台直接拋出 Exception！
 
 ---
 
@@ -41,6 +41,11 @@ GhostCheck 透過在專案中設定一道硬派的安全邊界，讓 AI Agent �
 ---
 
 ## ✨ 核心功能與改版亮點
+
+### 🛡️ v1.3.5: Epic 11 全數結案與全專案安全／核心深度審查修復
+*   **AI 供應鏈與容器出站精準化 (E11-F3)：** 修復 `AISupplyChainScanner` 多行 JSON／內聯 `npx` 偵測、消除 `Dockerfile` `FROM org/image` 誤報與 `github.com.evil.com` 網域繞過；接通 `EnvEgressGuard` Dockerfile 分支、改為 Compose 服務級網路隔離，並修復 Python `env={"PATH": os.environ[...]}` 安全白名單誤報與 2-hop alias 追蹤。
+*   **設定、快取、Baseline 與 CLI 完整性強化 (E11-F5 / E11-F6)：** 修復 TOML `enabled_checks` 覆寫語意與 `[tool.ghostcheck]` `timeout` 驗證；解耦 `AIMarker` repo 級 commit 掃描與去重；根治 `SeverityEngine` 快取命中遮罩熵降級；修復 `ghostcheck baseline create` 重跑自我清空缺陷；強制不存在掃描路徑、裸 `ghostcheck baseline` 與無效 `--timeout` 明確回傳 exit `2`；修復 `OWASPLLMReporter` `--no-color` ANSI 外洩與字母排序、SARIF/HTML/Console 邊界問題及 `honeypot --url` 換行注入。
+*   **重大安全繞過封堵與檢查器零明文加固：** 封堵 `ContextAuditor` `.rules`/`.cursorrules`/`/rules/` 文件壓制繞過；修復 `EnvScanner` 獨立 `.gitignore` 檢查；遮罩 `IaCScanner`/`CIAuditor` 輸出明文密鑰；修正 `ShadowAIDetector` 反轉 allowlist 與 `localhost` 埠號誤報；收緊 `SecretValidator` 避免外洩非 OpenAI `sk-` 金鑰；修復 OWASP `LLM09`（`hallucinated_package`）與 `LLM02`/`LLM06` 映射；封堵 PNG/JPEG 偽造尾端多態繞過並將異常 SVG fallback 加速逾百倍；同步清除中日文全形空白/Emoji、`'sam'`、`@scope/pkg`、`@Value` SpEL 與 Windows 路徑缺陷。
 
 ### ⚡ v1.3.4: 第二波解析器加固、O(N) 正則重寫與多模態／資料外洩精準化
 *   **SilentInstaller 解析器與 AST 遞迴防禦 (E11-F1)：** 將整檔 `input(`/`confirm(` HITL 豁免收斂為前 10 行鄰近檢查，修復 `--user`/`--no-deps`/`--save-dev` 長旗標誤判靜默安裝，改以精確正則位置切片修復 `poetry add`/`uv add`/`npm install` 偏移錯位，並於 `PackageInstallVisitor._resolve_command` 加入循環參考與深度上限（`MAX_RESOLVE_DEPTH = 32`）防範 `RecursionError`。
@@ -156,9 +161,9 @@ GhostCheck 提供針對特定風險向量的專屬指令：
 | :--- | :--- | :--- | :--- |
 | **完整安全掃描** | `ghostcheck scan` | 整個工作區 / Git 變更 | 掃描金鑰、IaC 錯誤配置、MCP 設定以及 Agent 規則安全性。 |
 | **專案規則初始化** | `ghostcheck init` | `.ghostcheckignore`, `ghostcheck.toml` | 自動偵測框架 Preset 並生成設定檔、Git Hooks (`--hook`) 或 CI 範本 (`--ci`)。 |
-| **檢查模組清單** | `ghostcheck list-checks` | 內建 27 項檢查器註冊表 | 列出所有支援的 27 大安全檢查模組與說明。 |
+| **檢查模組清單** | `ghostcheck list-checks` | 內建 29 項檢查器註冊表 | 列出所有支援的 29 大安全檢查模組與說明。 |
 | **本地誘捕部署** | `ghostcheck honeypot` | `.env.canary`, `aws_credentials.canary` | 一鍵部署或清理 (`--clean`) 誘捕憑證檔，偵測異常 Agent 讀取行為。 |
-| **依賴項真實性檢查** | `ghostcheck check-deps` | `requirements.txt`, `package.json` | 偵測 AI 幻覺套件與不安全的安全依賴。 |
+| **依賴項真實性檢查** | `ghostcheck check-deps` | `requirements.txt`, `package.json` | 偵測 PyPI/npm 幻覺與新註冊套件（OSV CVE 漏洞掃描請使用 `ghostcheck scan`）。 |
 | **機密資訊偵測** | `ghostcheck check-secrets` | 日誌、純文字、源碼 | 透過 AST 語法樹分析，精準識別 API Key 與憑證。 |
 | **Agent 專屬規則審核** | `ghostcheck check-rules` | `.agent/`, `.cursor/`, `.agentcortex/` | 驗證 Agent 指令檔，防止越權或篡改。 |
 
@@ -169,7 +174,7 @@ GhostCheck 提供針對特定風險向量的專屬指令：
 ### 📦 選項 A: 透過 GitHub 安裝 (標準安裝)
 推薦給大多數使用者，可獲取最新穩定版本：
 ```bash
-pip install git+https://github.com/KbWen/security-tools.git@v1.3.4
+pip install git+https://github.com/KbWen/security-tools.git@v1.3.5
 ```
 
 ### 🔨 選項 B: 從原始碼安裝

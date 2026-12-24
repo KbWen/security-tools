@@ -58,10 +58,11 @@ class OWASPLLMReporter(BaseReporterPlugin):
                 others.append(f)
 
         _print(f"\n{self._color(' --- OWASP LLM Top 10 Compliance Report --- ', 'CRITICAL')}")
-        _print(f"{self.colors['DIM']}{'='*self.terminal_width}{self.colors['RESET']}")
+        _print(self._color('='*self.terminal_width, 'DIM'))
 
         passed_count = 0
         total_categories = len(categories)
+        sev_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 
         for cat, cat_findings in categories.items():
             is_passed = len(cat_findings) == 0
@@ -71,32 +72,34 @@ class OWASPLLMReporter(BaseReporterPlugin):
             status_text = " PASSED " if is_passed else " FAILED "
             status_color = "INFO" if is_passed else "CRITICAL"
             
-            _print(f"\n{self.colors['BOLD']}{cat}{self.colors['RESET']} [{self._color(status_text, status_color)}]")
+            _print(f"\n{self._color(cat, 'BOLD')} [{self._color(status_text, status_color)}]")
             
             if not is_passed:
-                # Group by severity
-                sorted_f = sorted(cat_findings, key=lambda x: {"CRITICAL":0, "HIGH":1, "MEDIUM":2, "LOW":3, "INFO":4}.get(x.get('severity') or 'INFO', 5))
+                # Group by severity rank
+                sorted_f = sorted(cat_findings, key=lambda x: sev_rank.get(str(x.get('severity') or 'INFO').upper(), 5))
                 for f in sorted_f:
-                    sev = f.get('severity') or 'INFO'
+                    sev = str(f.get('severity') or 'INFO').upper()
                     title = f.get('name') or f.get('pattern_name') or f.get('rule_name') or f.get('package') or "Issue"
                     loc = f"{f.get('file')}:{f.get('line')}" if f.get('line') else f.get('file', 'N/A')
                     _print(f"  {self._color(f' {sev:<8} ', sev)} {title} ({loc})")
                 _print(f"  {self._color('Remediation:', 'INFO')} {remediations.get(cat, 'N/A')}")
             else:
-                _print(f"  {self.colors['DIM']}No violations detected.{self.colors['RESET']}")
+                _print(f"  {self._color('No violations detected.', 'DIM')}")
 
         if others:
-            _print(f"\n{self.colors['BOLD']}Other Security Findings{self.colors['RESET']}")
-            for f in sorted(others, key=lambda x: x.get('severity') or 'INFO')[:10]: # Limit to 10
-                sev = f.get('severity') or 'INFO'
-                title = f.get('name') or f.get('pattern_name') or f.get('rule_name') or "Issue"
-                _print(f"  {self._color(f' {sev:<8} ', sev)} {title} ({f.get('file')})")
+            _print(f"\n{self._color('Other Security Findings', 'BOLD')}")
+            sorted_others = sorted(others, key=lambda x: sev_rank.get(str(x.get('severity') or 'INFO').upper(), 5))
+            for f in sorted_others[:10]: # Limit to 10
+                sev = str(f.get('severity') or 'INFO').upper()
+                title = f.get('name') or f.get('pattern_name') or f.get('rule_name') or f.get('package') or "Issue"
+                loc = f"{f.get('file')}:{f.get('line')}" if f.get('line') else f.get('file', 'N/A')
+                _print(f"  {self._color(f' {sev:<8} ', sev)} {title} ({loc})")
             if len(others) > 10:
-                _print(f"  {self.colors['DIM']}... and {len(others)-10} more findings.{self.colors['RESET']}")
+                _print(f"  {self._color(f'... and {len(others)-10} more findings.', 'DIM')}")
 
         compliance_pct = (passed_count / total_categories) * 100
         score_color = "INFO" if compliance_pct == 100 else ("MEDIUM" if compliance_pct > 70 else "CRITICAL")
         
-        _print(f"\n{self.colors['DIM']}{'-'*self.terminal_width}{self.colors['RESET']}")
+        _print(f"\n{self._color('-'*self.terminal_width, 'DIM')}")
         _print(f"Compliance Ratio: {self._color(f'{compliance_pct:.1f}%', score_color)} ({passed_count}/{total_categories} Categories Passed)")
-        _print(f"{self.colors['DIM']}{'='*self.terminal_width}{self.colors['RESET']}\n")
+        _print(f"{self._color('='*self.terminal_width, 'DIM')}\n")

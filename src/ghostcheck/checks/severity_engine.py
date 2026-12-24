@@ -18,23 +18,31 @@ class SeverityEngine:
         return findings
 
     def adjust_finding(self, finding):
-        # 1. Entropy-based adjustment (High entropy -> High severity/priority)
+        # 1. Entropy-based adjustment:
+        # Use _raw_value when available; only fall back to value_preview if it is unmasked
+        # (contains no '*' mask chars) and at least 8 chars long (so masked previews like
+        # AKIA****MPLE and short non-secret values like "*" or "DEBUG=1" are never downgraded).
         entropy_source = finding.get("_raw_value")
         if not entropy_source and "value_preview" in finding:
-            entropy_source = str(finding["value_preview"]).replace("*", "")
-            
-        if entropy_source:
+            preview_str = str(finding["value_preview"])
+            if "*" not in preview_str and len(preview_str) >= 8:
+                entropy_source = preview_str
+        if entropy_source and not finding.get("_entropy_checked"):
             entropy = self._calculate_entropy(entropy_source)
+            finding["_entropy_checked"] = True
             if entropy < 3.0:
                 # Likely false positive or very common string
                 self._downgrade(finding, "low entropy")
 
-        # 2. Path-based adjustment
-        file_path = finding.get("file", "")
-        if self._is_test_or_fixture(file_path):
-            self._downgrade(finding, "test/fixture directory")
-        elif self._is_ai_output(file_path):
-            self._upgrade(finding, "AI generated output")
+        # 2. Path-based adjustment (skip if already adjusted to prevent double downgrade/upgrade)
+        if not finding.get("_path_adjusted"):
+            file_path = finding.get("file", "")
+            if self._is_test_or_fixture(file_path):
+                self._downgrade(finding, "test/fixture directory")
+                finding["_path_adjusted"] = True
+            elif self._is_ai_output(file_path):
+                self._upgrade(finding, "AI generated output")
+                finding["_path_adjusted"] = True
 
     def _calculate_entropy(self, s):
         if not s:

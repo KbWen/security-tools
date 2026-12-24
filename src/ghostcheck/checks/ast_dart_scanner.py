@@ -18,6 +18,8 @@ class DartASTScanner(BaseScannerPlugin):
     def scan(self, files: List[str], config: Any) -> List[Dict]:
         findings = []
         for file_path in files:
+            if not file_path.lower().endswith('.dart'):
+                continue
             try:
                 with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
                     content = f.read()
@@ -41,11 +43,11 @@ class DartASTScanner(BaseScannerPlugin):
             return findings
 
         # Matches: const key = "value" or String key = "value" or var key = 'value' or key: "value"
-        assignment_pattern = re.compile(rf'(?:(?:const|final|String\??|var|late)\s+)*(\w+)\s*[:=]\s*["\']([^"\']+)["\']')
+        assignment_pattern = re.compile(r'(?:(?:const|final|String\??|var|late)\s+)*(\w+)\s*[:=]\s*(["\'])([^"\'\r\n]+)\2')
         
         for match in assignment_pattern.finditer(content):
             var_name = match.group(1)
-            var_value = match.group(2)
+            var_value = match.group(3)
             
             for pattern in self.secret_patterns:
                 p_regex = pattern.get('pattern')
@@ -63,15 +65,18 @@ class DartASTScanner(BaseScannerPlugin):
                             "name": f"Dart Hardcoded {pattern.get('name', 'Secret')}",
                             "message": f"Potential {pattern.get('name', 'Secret')} found in Dart variable '{var_name}'.",
                             "value_preview": masked,
+                            "_raw_value": val,
                             "context": f"{var_name} = \"{masked}\"",
                             "remediation": "Use flutter_dotenv or compile-time variables (--dart-define)."
                         })
                         break
-                except re.error: continue
+                except re.error as e:
+                    logger.debug("DartASTScanner regex error: %s", e)
+                    continue
 
-        # 2. Leaky Debug Prints
+        # 2. Leaky Debug Prints (use \b boundary to avoid matching fingerprint/blueprint/sprint)
         leaky_vars = r'(?:password|api[Kk]ey|token|secret|credential|auth)'
-        print_pattern = rf'print\s*\(\s*({leaky_vars})\s*\)'
+        print_pattern = rf'\b(?:print|debugPrint)\s*\(\s*({leaky_vars})\s*\)'
         for match in re.finditer(print_pattern, content):
             findings.append({
                 "file": file_path,

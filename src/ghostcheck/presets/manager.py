@@ -1,5 +1,8 @@
 import os
 import json
+import logging
+
+logger = logging.getLogger(__name__)
 
 class PresetManager:
     """Manages framework-specific scan presets and auto-detection logic."""
@@ -74,8 +77,18 @@ class PresetManager:
                 with open(pkg_json, 'r', encoding='utf-8') as f:
                     content = f.read()
                     if '"next"' in content: return "next.js"
-                    if '"react-native"' in content: return "react-native"
             except (IOError, json.JSONDecodeError): pass
+
+        # Check Python manifests for FastAPI
+        for py_manifest in ("pyproject.toml", "requirements.txt"):
+            py_path = os.path.join(root_path, py_manifest)
+            if os.path.exists(py_path):
+                try:
+                    with open(py_path, 'r', encoding='utf-8', errors='ignore') as f:
+                        if "fastapi" in f.read().lower():
+                            return "fastapi"
+                except IOError as e:
+                    logger.debug("Failed reading %s during preset detection: %s", py_path, e)
 
         try:
             if any(f.endswith('.tf') for f in os.listdir(root_path) if os.path.isfile(os.path.join(root_path, f))):

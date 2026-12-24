@@ -20,8 +20,10 @@ class PromptTemplateScanner(BaseScannerPlugin):
 
     def _is_safe_path(self, file_path: str) -> bool:
         try:
-            abs_path = os.path.normpath(os.path.realpath(file_path))
-            root_abs = os.path.normpath(self.root_path)
+            abs_path = os.path.normcase(os.path.normpath(os.path.realpath(file_path)))
+            root_abs = os.path.normcase(os.path.normpath(os.path.realpath(self.root_path)))
+            if not os.path.isdir(root_abs):
+                root_abs = os.path.dirname(root_abs)
             return os.path.commonpath([root_abs, abs_path]) == root_abs
         except (ValueError, OSError):
             return False
@@ -37,18 +39,18 @@ class PromptTemplateScanner(BaseScannerPlugin):
             filepath_lower = file_path.lower().replace('\\', '/')
             filename = os.path.basename(file_path).lower()
             
-            # Identify prompt template files
+            # Identify prompt template files (case-insensitive for Windows/mixed-case repos)
             is_prompt_file = (
-                file_path.endswith('.prompt') or
-                file_path.endswith('.jinja2') or
-                file_path.endswith('.jinja') or
-                file_path.endswith('.tmpl') or
-                file_path.endswith('.template') or
+                filepath_lower.endswith('.prompt') or
+                filepath_lower.endswith('.jinja2') or
+                filepath_lower.endswith('.jinja') or
+                filepath_lower.endswith('.tmpl') or
+                filepath_lower.endswith('.template') or
                 ('prompts/' in filepath_lower and (
-                    file_path.endswith('.md') or 
-                    file_path.endswith('.txt') or 
-                    file_path.endswith('.yaml') or 
-                    file_path.endswith('.yml')
+                    filepath_lower.endswith('.md') or
+                    filepath_lower.endswith('.txt') or
+                    filepath_lower.endswith('.yaml') or
+                    filepath_lower.endswith('.yml')
                 ))
             )
             
@@ -98,7 +100,7 @@ class PromptTemplateScanner(BaseScannerPlugin):
                         "line": line_num,
                         "name": "high_risk_placeholder_name",
                         "severity": "HIGH",
-                        "suggestion": f"Placeholder '{expr}' contains name '{var_name}' reserved for LLM system directives. An attacker could exploit this to override instructions. Rename the variable (e.g. to 'user_role' or 'organization_rules') or add inline comment '# ghostcheck-ignore high_risk_placeholder_name' if this is a false positive.",
+                        "suggestion": f"Placeholder '{expr}' contains name '{var_name}' reserved for LLM system directives. An attacker could exploit this to override instructions. Rename the variable (e.g. to 'user_role' or 'organization_rules') or add inline comment '# ghostcheck-ignore: high_risk_placeholder_name' if this is a false positive.",
                         "context": line.strip()
                     })
 
@@ -113,12 +115,13 @@ class PromptTemplateScanner(BaseScannerPlugin):
                         "line": line_num,
                         "name": "high_risk_placeholder_name",
                         "severity": "HIGH",
-                        "suggestion": f"Jinja2 placeholder '{{{{ {expr} }}}}' contains name '{var_name}' reserved for LLM system directives. An attacker could exploit this to override instructions. Rename the variable or add inline comment '# ghostcheck-ignore high_risk_placeholder_name' if this is a false positive.",
+                        "suggestion": f"Jinja2 placeholder '{{{{ {expr} }}}}' contains name '{var_name}' reserved for LLM system directives. An attacker could exploit this to override instructions. Rename the variable or add inline comment '# ghostcheck-ignore: high_risk_placeholder_name' if this is a false positive.",
                         "context": line.strip()
                     })
 
         # Rule 2: Missing Delimiters / Input Boundary Constraints
         all_placeholders = []
+        seen_spans = set()
         
         # We need offsets to calculate "before" and "after" context
         for match in fstring_placeholder_re.finditer(content):
@@ -127,10 +130,14 @@ class PromptTemplateScanner(BaseScannerPlugin):
                 continue
             if end < len(content) and content[end] == '}':
                 continue
+            seen_spans.add((start, end))
             all_placeholders.append((match.group(1).strip(), start, end))
 
         for match in jinja_placeholder_re.finditer(content):
-            all_placeholders.append((match.group(1).strip(), match.start(), match.end()))
+            span = (match.start(), match.end())
+            if span not in seen_spans:
+                seen_spans.add(span)
+                all_placeholders.append((match.group(1).strip(), match.start(), match.end()))
 
         # 1. Positional format placeholders like {} or {0} (preventing ReDoS by avoiding nested/overlapping spaces)
         pos_placeholder_re = re.compile(r'(?<!{){(\d*)}(?!})')
@@ -140,7 +147,9 @@ class PromptTemplateScanner(BaseScannerPlugin):
                 continue
             if end < len(content) and content[end] == '}':
                 continue
-            all_placeholders.append((match.group(0), start, end))
+            if (start, end) not in seen_spans:
+                seen_spans.add((start, end))
+                all_placeholders.append((match.group(0), start, end))
 
         # 2. printf-style %s or %(name)s
         percent_placeholder_re = re.compile(r'(?<!%)%(\([a-zA-Z0-9_]+\))?[sSdD]')
@@ -223,7 +232,7 @@ class PromptTemplateScanner(BaseScannerPlugin):
                     "suggestion": f"Placeholder '{var_name}' is interpolated without clear delimiters. "
                                   f"Wrap user input in XML tags (e.g. <input>{{{var_name}}}</input>), "
                                   f"triple quotes (\"\"\"), or horizontal rules (---) to isolate it from system instructions. "
-                                  f"If this is a simple template where injection is not a concern, add inline comment '# ghostcheck-ignore missing_input_delimiter' to bypass.",
+                                  f"If this is a simple template where injection is not a concern, add inline comment '# ghostcheck-ignore: missing_input_delimiter' to bypass.",
                     "context": placeholder_line
                 })
 
@@ -240,7 +249,7 @@ class PromptTemplateScanner(BaseScannerPlugin):
                     "severity": "HIGH",
                     "suggestion": f"Use of '| safe' filter with placeholder '{match.group(1).strip()}'. "
                                   f"This disables HTML escaping and can lead to cross-site scripting (XSS) or injection if rendered in a web/UI context. "
-                                  f"If you intentionally want to bypass escaping for trusted input, add inline comment '# ghostcheck-ignore insecure_jinja_safe_filter'.",
+                                  f"If you intentionally want to bypass escaping for trusted input, add inline comment '# ghostcheck-ignore: insecure_jinja_safe_filter'.",
                     "context": line.strip()
                 })
 
@@ -257,7 +266,7 @@ class PromptTemplateScanner(BaseScannerPlugin):
                     "severity": "HIGH",
                     "suggestion": f"Insecure block-level autoescape override detected: '{match.group(1)}'. "
                                   f"This disables autoescaping for all contents inside the block and can lead to injection or XSS. "
-                                  f"If you intentionally want to bypass escaping for trusted input, add inline comment '# ghostcheck-ignore insecure_jinja_autoescape_override'.",
+                                  f"If you intentionally want to bypass escaping for trusted input, add inline comment '# ghostcheck-ignore: insecure_jinja_autoescape_override'.",
                     "context": line.strip()
                 })
 
@@ -279,7 +288,7 @@ class PromptTemplateScanner(BaseScannerPlugin):
                     "severity": "MEDIUM",
                     "suggestion": f"Suspicious instruction override phrasing detected: '{line.strip()}'. "
                                   f"Ensure this is not a hardcoded prompt injection vulnerability or bad example. "
-                                  f"If this is a defensive instruction or test fixture, add inline comment '# ghostcheck-ignore suspicious_jailbreak_phrasing'.",
+                                  f"If this is a defensive instruction or test fixture, add inline comment '# ghostcheck-ignore: suspicious_jailbreak_phrasing'.",
                     "context": line.strip()
                 })
 
@@ -313,7 +322,7 @@ class PromptTemplateScanner(BaseScannerPlugin):
                     "severity": "MEDIUM",
                     "suggestion": f"Suspicious multiline instruction override phrasing detected: '{first_line}'. "
                                   f"Ensure this is not a hardcoded prompt injection vulnerability or bad example. "
-                                  f"If this is a defensive instruction or test fixture, add inline comment '# ghostcheck-ignore suspicious_jailbreak_phrasing'.",
+                                  f"If this is a defensive instruction or test fixture, add inline comment '# ghostcheck-ignore: suspicious_jailbreak_phrasing'.",
                     "context": first_line
                 })
 

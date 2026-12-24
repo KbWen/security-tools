@@ -109,8 +109,9 @@ class FirebaseRulesAuditor(BaseScannerPlugin):
             return []
 
         if 'database.rules.json' in path_lower:
+            cleaned_json = self._strip_rules_comments(content)
             rtdb_p = self.rules_patterns[3]
-            for match in re.finditer(rtdb_p['pattern'], content, re.IGNORECASE):
+            for match in re.finditer(rtdb_p['pattern'], cleaned_json, re.IGNORECASE):
                 start_offset = match.start()
                 line_idx = content.count('\n', 0, start_offset)
                 context_preview = content[max(0, start_offset - 20):min(len(content), match.end() + 20)].replace('\n', ' ')
@@ -125,11 +126,13 @@ class FirebaseRulesAuditor(BaseScannerPlugin):
             return findings
 
         cleaned = self._strip_rules_comments(content)
+        # Use backreference (\d+)\s*==\s*\1 so `1 == 2` (always false) never flags,
+        # and also detect `|| true` tautology bypasses.
         allow_all_re = re.compile(
-            r'^\s*allow\s+([^:]+?)\s*:\s*if\s*(?:true|\(\s*true\s*\)|\d+\s*==\s*\d+|\(\s*\d+\s*==\s*\d+\s*\))\s*$',
+            r'^\s*allow\s+([^:]+?)\s*:\s*if\s*(?:true|\(\s*true\s*\)|(\d+)\s*==\s*\2|\(\s*(\d+)\s*==\s*\3\s*\)|[^;{}]*\|\|\s*\(?\s*true\s*\)?|\(?\s*true\s*\)?\s*\|\|[^;{}]*)\s*$',
             re.IGNORECASE,
         )
-        allow_op_re = re.compile(r'\ballow\s+(?:read|write|create|update|delete)\b', re.IGNORECASE)
+        allow_op_re = re.compile(r'\ballow\s+(?:read|write|get|list|create|update|delete)\b', re.IGNORECASE)
         auth_null_re = re.compile(r'(?<![.\w])(?:request\.)?auth\s*==\s*null\b', re.IGNORECASE)
 
         read_meta = self.rules_patterns[0]
@@ -147,7 +150,7 @@ class FirebaseRulesAuditor(BaseScannerPlugin):
                 start_offset = stmt_start + len(stmt_text) - len(stmt_text.lstrip())
                 line_idx = content.count('\n', 0, start_offset)
                 context_preview = content[max(0, start_offset - 20):min(len(content), stmt_start + m_all.end() + 20)].replace('\n', ' ')
-                if re.search(r'\bread\b', ops, re.IGNORECASE):
+                if re.search(r'\b(?:read|get|list)\b', ops, re.IGNORECASE):
                     findings.append({
                         "file": file_path,
                         "line": line_idx + 1,
@@ -156,7 +159,7 @@ class FirebaseRulesAuditor(BaseScannerPlugin):
                         "suggestion": read_meta['suggestion'],
                         "context": context_preview.strip()
                     })
-                if re.search(r'\bwrite\b', ops, re.IGNORECASE):
+                if re.search(r'\b(?:write|create|update|delete)\b', ops, re.IGNORECASE):
                     findings.append({
                         "file": file_path,
                         "line": line_idx + 1,
@@ -170,6 +173,10 @@ class FirebaseRulesAuditor(BaseScannerPlugin):
             if m_allow:
                 m_null = auth_null_re.search(stmt_text, m_allow.end())
                 if m_null:
+                    # Skip negated auth-null checks such as `!(request.auth == null)`
+                    before_null = stmt_text[m_allow.end():m_null.start()].rstrip()
+                    if re.search(r'!\s*\(?$', before_null):
+                        continue
                     start_offset = stmt_start + m_allow.start()
                     line_idx = content.count('\n', 0, start_offset)
                     match_end = stmt_start + m_null.end()

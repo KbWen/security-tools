@@ -57,6 +57,10 @@ class GitDiffScanner:
             "GIT_EXEC_PATH",
             "GIT_CONFIG_GLOBAL",
             "GIT_CONFIG_SYSTEM",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_SSH_COMMAND",
+            "GIT_ASKPASS",
         ):
             safe_env.pop(var, None)
         return safe_env
@@ -142,8 +146,14 @@ class GitDiffScanner:
                 return False
             safe_env = self._safe_git_env()
             cwd = os.path.dirname(os.path.abspath(self.project_root)) or "." if os.path.isfile(self.project_root) else self.project_root
+            hardening_flags = [
+                "-c", "core.quotePath=false",
+                "-c", "core.fsmonitor=false",
+                "-c", "core.hooksPath=/dev/null",
+                "-c", "diff.external=false",
+            ]
             subprocess.run(
-                [git_bin, "rev-parse", "--is-inside-work-tree"],
+                [git_bin] + hardening_flags + ["rev-parse", "--is-inside-work-tree"],
                 cwd=cwd,
                 capture_output=True,
                 check=True,

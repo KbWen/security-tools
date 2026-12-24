@@ -139,9 +139,16 @@ class HallucinationChecker(BaseScannerPlugin):
             cache_to_save['integrity'] = integrity_hash
 
             tmp_file = f"{self.cache_file}.tmp.{os.getpid()}.{threading.get_ident()}"
-            with open(tmp_file, 'w', encoding='utf-8') as f:
-                json.dump(cache_to_save, f, separators=(',', ':'))
-            os.replace(tmp_file, self.cache_file)
+            try:
+                with open(tmp_file, 'w', encoding='utf-8') as f:
+                    json.dump(cache_to_save, f, separators=(',', ':'))
+                os.replace(tmp_file, self.cache_file)
+            finally:
+                if os.path.exists(tmp_file):
+                    try:
+                        os.unlink(tmp_file)
+                    except OSError:
+                        pass
         except (IOError, OSError) as e:
             logger.debug(f"Failed to save hallucination cache: {e}")
 
@@ -188,18 +195,23 @@ class HallucinationChecker(BaseScannerPlugin):
         findings = []
         try:
             data = json.loads(file_content)
-            deps = data.get('dependencies', {})
-            dev_deps = data.get('devDependencies', {})
+            if not isinstance(data, dict):
+                return findings
+            raw_deps = data.get('dependencies')
+            raw_dev_deps = data.get('devDependencies')
+            deps = raw_deps if isinstance(raw_deps, dict) else {}
+            dev_deps = raw_dev_deps if isinstance(raw_dev_deps, dict) else {}
             all_deps = {**deps, **dev_deps}
             
             for pkg, ver in all_deps.items():
-                # Filter out workspace, local, or git dependencies (e.g. workspace:*, file:..., link:..., portal:...)
+                # Filter out workspace, local, alias, or git dependencies
                 if isinstance(ver, str):
                     ver_clean = ver.strip().lower()
                     if (ver_clean.startswith('workspace:') or
                         ver_clean.startswith('file:') or
                         ver_clean.startswith('link:') or
                         ver_clean.startswith('portal:') or
+                        ver_clean.startswith('npm:') or
                         ver_clean.startswith('git+') or
                         ver_clean.startswith('github:') or
                         '://' in ver_clean):
@@ -207,8 +219,8 @@ class HallucinationChecker(BaseScannerPlugin):
                 result, network_called = self._check_package("npm", pkg)
                 if result:
                     findings.append(result)
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as e:
+            logger.debug(f"Failed parsing package.json in HallucinationChecker: {e}")
         return findings
 
     def _parse_requirements(self, content):
@@ -226,8 +238,10 @@ class HallucinationChecker(BaseScannerPlugin):
             # Skip pip flags and options (e.g. --extra-index-url, -r, -c, -i, -f)
             if line.startswith(('--', '-r', '-c', '-i', '-f')):
                 continue
-            # Skip direct URLs or VCS references
+            # Skip direct URLs, PEP 508 direct URL references (`pkg @ https://...`), or VCS references
             if any(line.startswith(prefix) for prefix in ('http://', 'https://', 'git+', 'hg+', 'svn+', 'bzr+', 'file:', './', '../')):
+                continue
+            if ' @ ' in line or re.search(r'@\s*(?:https?://|git\+|file:|ssh://)', line):
                 continue
             # Strip trailing comments (whitespace preceding #)
             line = re.sub(r'\s+#.*$', '', line).strip()
@@ -318,7 +332,10 @@ class HallucinationChecker(BaseScannerPlugin):
                     created_at = min(upload_times)
                 
                 if created_at:
-                    age_days = (datetime.now() - datetime.strptime(created_at, '%Y-%m-%dT%H:%M:%S')).days
+                    from datetime import timezone
+                    clean_ts = created_at.split('.')[0].rstrip('Z')
+                    parsed_dt = datetime.strptime(clean_ts, '%Y-%m-%dT%H:%M:%S').replace(tzinfo=timezone.utc)
+                    age_days = (datetime.now(timezone.utc) - parsed_dt).days
                     if age_days < 30:
                         return {
                             "package": pkg_name, 
@@ -370,11 +387,12 @@ class HallucinationChecker(BaseScannerPlugin):
                 created_at_str = time_data.get('created')
                 
                 if created_at_str:
+                    from datetime import timezone
                     try:
-                        created_at = datetime.strptime(created_at_str, '%Y-%m-%dT%H:%M:%S.%fZ')
+                        created_at = datetime.strptime(created_at_str, '%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc)
                     except ValueError:
-                        created_at = datetime.strptime(created_at_str, '%Y-%m-%dT%H:%M:%SZ')
-                    age_days = (datetime.now() - created_at).days
+                        created_at = datetime.strptime(created_at_str, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+                    age_days = (datetime.now(timezone.utc) - created_at).days
                     if age_days < 30:
                         return {
                             "package": pkg_name, 
@@ -417,7 +435,9 @@ class HallucinationChecker(BaseScannerPlugin):
         safe_pkg = urllib.parse.quote(pkg_name)
         url = f"https://crates.io/api/v1/crates/{safe_pkg}"
         try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'ghostcheck/1.3.4'})
+            from .. import __version__
+            from datetime import timezone
+            req = urllib.request.Request(url, headers={'User-Agent': f'ghostcheck/{__version__}'})
             with self._open_url(req) as response:
                 status_code = getattr(response, 'status', getattr(response, 'code', 200))
                 status = "OK" if status_code == 200 else "ERROR"
@@ -427,8 +447,8 @@ class HallucinationChecker(BaseScannerPlugin):
                 if created_at_str:
                     try:
                         clean_date = created_at_str.split('.')[0].rstrip('Z')
-                        created_at = datetime.fromisoformat(clean_date)
-                        age_days = (datetime.now() - created_at).days
+                        created_at = datetime.fromisoformat(clean_date).replace(tzinfo=timezone.utc)
+                        age_days = (datetime.now(timezone.utc) - created_at).days
                         if age_days < 30:
                             return {
                                 "package": pkg_name,

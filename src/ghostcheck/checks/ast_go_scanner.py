@@ -18,6 +18,8 @@ class GoASTScanner(BaseScannerPlugin):
     def scan(self, files: List[str], config: Any) -> List[Dict]:
         findings = []
         for file_path in files:
+            if not file_path.lower().endswith('.go'):
+                continue
             try:
                 with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
                     content = f.read()
@@ -40,12 +42,12 @@ class GoASTScanner(BaseScannerPlugin):
         if not file_path.lower().endswith('.go'):
             return findings
 
-        # Matches assignments: key := "value", var key = `value`, or struct fields / map keys: Key: "value"
-        assignment_pattern = re.compile(rf'(\w+)\s*(?::=|=|:)\s*(["`])([^"`]+)\2')
+        # Matches assignments: key := "value", var key = `raw "json"`, or struct/map keys: Key: "value"
+        assignment_pattern = re.compile(r'(\w+)\s*(?::=|=|:)\s*(?:"([^"\r\n]+)"|`([^`]+)`)')
         
         for match in assignment_pattern.finditer(content):
             var_name = match.group(1)
-            var_value = match.group(3)
+            var_value = match.group(2) if match.group(2) is not None else match.group(3)
             
             # Now check var_value against all secret patterns
             for pattern in self.secret_patterns:
@@ -66,11 +68,13 @@ class GoASTScanner(BaseScannerPlugin):
                             "name": f"Go Hardcoded {pattern.get('name', 'Secret')}",
                             "message": f"Potential {pattern.get('name', 'Secret')} found in Go variable '{var_name}'.",
                             "value_preview": masked,
+                            "_raw_value": val,
                             "context": f"{var_name} := \"{masked}\"",
                             "remediation": f"Move the {pattern.get('name', 'Secret')} to an environment variable or secret manager."
                         })
                         break
-                except re.error:
+                except re.error as e:
+                    logger.debug("GoASTScanner regex error: %s", e)
                     continue
 
         return findings

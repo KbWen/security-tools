@@ -48,13 +48,13 @@ class CIAuditor(BaseScannerPlugin):
         self.gha_patterns = [
             {
                 "name": "gha_unpinned_action",
-                "pattern": r'uses:\s*[^@\s]+@(?![a-fA-F0-9]{40}\b)[a-zA-Z0-9_./-]+', # Flags any mutable tag/branch (not 40-char SHA)
+                "pattern": r'uses:\s*[^@\s]+@(?!(?:[a-fA-F0-9]{40}\b|sha256:[a-fA-F0-9]{64}\b))[a-zA-Z0-9_.:/-]+',
                 "severity": "LOW",
-                "suggestion": "Pin actions to specific commit SHAs for supply chain security."
+                "suggestion": "Pin actions to specific commit SHAs (or sha256 digests for docker:// actions) for supply chain security."
             },
             {
                 "name": "gha_secret_exposure_in_run",
-                "pattern": r'echo\s+(?:["\']?\$[A-Za-z0-9_]*(?:SECRET|TOKEN|KEY|PASSWORD|CREDENTIAL|AUTH|PRIVATE)[A-Za-z0-9_]*["\']?|["\']?\$\{\{\s*secrets\.[^\}]+\s*\}\}["\']?)',
+                "pattern": r'echo\s+(?:-[en]+\s+)*["\']?[^\r\n"\']*(?:\$\{?[A-Za-z0-9_]*(?:SECRET|TOKEN|KEY|PASSWORD|CREDENTIAL|AUTH|PRIVATE)[A-Za-z0-9_]*\}?|\$\{\{\s*secrets\.[^\}]+\s*\}\})',
                 "severity": "MEDIUM",
                 "suggestion": "Avoid echoing secrets or using them directly in shell scripts. Use them as env vars if needed."
             }
@@ -80,15 +80,9 @@ class CIAuditor(BaseScannerPlugin):
         self.mobile_ci_patterns = [
             {
                 "name": "fastlane_hardcoded_password",
-                "pattern": r'(password|api_key|token)\s*[:=]\s*["\'][^"\']+["\']',
+                "pattern": r'(password|api_key|token)\s*[:=]\s*(["\'])([^"\'\r\n]+)\2',
                 "severity": "HIGH",
                 "suggestion": "Use environment variables or Fastlane Match for credentials."
-            },
-            {
-                "name": "fastlane_match_git_url_missing",
-                "pattern": r'match.*git_url', # Just a presence check for now
-                "severity": "INFO",
-                "suggestion": "Ensure Fastlane Match is using a secure private repository."
             }
         ]
 
@@ -106,7 +100,7 @@ class CIAuditor(BaseScannerPlugin):
             path_lower = file_path.replace('\\', '/').lower()
             filename = path_lower.split('/')[-1]
             is_ci = any(x in path_lower for x in ['.github/workflows', '.gitlab-ci', 'fastfile', 'matchfile', 'appfile'])
-            is_mobile_cfg = any(k in filename for k in ['key.properties', 'googleservice-info.plist', 'google-services.json'])
+            is_mobile_cfg = filename in ('key.properties', 'googleservice-info.plist', 'google-services.json')
             
             if is_ci or is_mobile_cfg:
                 try:
@@ -271,6 +265,21 @@ class CIAuditor(BaseScannerPlugin):
                     continue
 
                 line_idx = content.count('\n', 0, start_offset)
+                if p['name'] == 'fastlane_hardcoded_password':
+                    key_name = match.group(1)
+                    raw_secret = match.group(3)
+                    masked = raw_secret[:4] + "*" * (len(raw_secret) - 8) + raw_secret[-4:] if len(raw_secret) > 8 else "****"
+                    findings.append({
+                        "file": file_path,
+                        "line": line_idx + 1,
+                        "name": p['name'],
+                        "severity": p['severity'],
+                        "suggestion": p['suggestion'],
+                        "context": f'{key_name}: "{masked}"',
+                        "_raw_value": raw_secret,
+                    })
+                    continue
+
                 context_preview = content[max(0, start_offset - 10):min(len(content), match.end() + 10)].replace('\n', ' ')
                 
                 findings.append({
@@ -281,10 +290,25 @@ class CIAuditor(BaseScannerPlugin):
                     "suggestion": p['suggestion'],
                     "context": context_preview.strip()
                 })
+
+        # Fastlane match invocation missing git_url
+        if is_fastlane:
+            m_match = re.search(r'(?m)^\s*match(?:\s*\(|\s+)', content)
+            if m_match and not re.search(r'\bgit_url\b', content):
+                line_idx = content.count('\n', 0, m_match.start())
+                findings.append({
+                    "file": file_path,
+                    "line": line_idx + 1,
+                    "name": "fastlane_match_git_url_missing",
+                    "severity": "INFO",
+                    "suggestion": "Specify git_url explicitly for Fastlane Match using a secure private repository.",
+                    "context": content[m_match.start():m_match.start() + 40].splitlines()[0].strip()
+                })
                     
-        # Critical: check if signing keys are committed
-        mobile_keys = ['key.properties', 'googleservice-info.plist', 'google-services.json']
-        if any(k in path_lower for k in mobile_keys) and not path_lower.endswith('.gitignore'):
+        # Critical: check if signing keys are committed (exact basename, excluding .example/.template)
+        mobile_keys = {'key.properties', 'googleservice-info.plist', 'google-services.json'}
+        filename_lower = os.path.basename(path_lower)
+        if filename_lower in mobile_keys:
              findings.append({
                 "file": file_path,
                 "line": 1,

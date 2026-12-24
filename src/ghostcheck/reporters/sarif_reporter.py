@@ -40,17 +40,18 @@ class SarifReporter(BaseReporterPlugin):
             print(f"SARIF report generated at {output_path}")
 
     def _get_rule_id(self, f):
-        return f.get('name') or f.get('pattern_name') or f.get('rule_name') or f.get('rule_id') or 'generic-security-finding'
+        return f.get('name') or f.get('pattern_name') or f.get('rule_name') or f.get('rule_id') or f.get('package') or 'generic-security-finding'
 
     def _get_rules(self, findings):
         rules = {}
         for f in findings:
             rule_id = self._get_rule_id(f)
             if rule_id not in rules:
+                desc = f.get('message') or f.get('suggestion') or f.get('description') or 'Security finding detected by GhostCheck'
                 rules[rule_id] = {
                     "id": rule_id,
                     "shortDescription": {
-                        "text": f.get('message', f.get('suggestion', 'Security finding detected by GhostCheck'))
+                        "text": str(desc)
                     },
                     "defaultConfiguration": {
                         "level": self._map_severity(f.get('severity', 'MEDIUM'))
@@ -67,16 +68,18 @@ class SarifReporter(BaseReporterPlugin):
                 start_line = max(1, int(raw_line))
             except (ValueError, TypeError):
                 start_line = 1
+            msg = f.get('message') or f.get('suggestion') or f.get('description') or f'Security finding: {rule_id}'
+            uri = str(f.get('file') or 'unknown').replace('\\', '/')
             results.append({
                 "ruleId": rule_id,
                 "message": {
-                    "text": f.get('message', f.get('suggestion', ''))
+                    "text": str(msg)
                 },
                 "locations": [
                     {
                         "physicalLocation": {
                             "artifactLocation": {
-                                "uri": str(f.get('file', 'unknown')).replace('\\', '/')
+                                "uri": uri
                             },
                             "region": {
                                 "startLine": start_line
@@ -96,4 +99,4 @@ class SarifReporter(BaseReporterPlugin):
             "LOW": "note",
             "INFO": "note"
         }
-        return mapping.get(severity, "warning")
+        return mapping.get(str(severity or 'MEDIUM').upper(), "warning")

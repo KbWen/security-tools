@@ -37,10 +37,11 @@ class SecretValidator:
             return None
 
         is_modern_openai = bool(re.match(r'^sk-(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{10,}$', token))
-        is_legacy_openai = bool(re.match(r'^sk-[A-Za-z0-9]{20,}$', token))
-        is_named_openai = "openai" in name and token.startswith("sk-")
+        # Legacy OpenAI keys contain the T3BlbkFJ marker (or explicitly named OpenAI key with >=48 alphanumeric chars)
+        is_legacy_openai = bool(re.match(r'^sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}$', token))
+        is_named_openai_legacy = "openai" in name and bool(re.match(r'^sk-[A-Za-z0-9]{48,}$', token))
 
-        if is_modern_openai or is_legacy_openai or is_named_openai:
+        if is_modern_openai or is_legacy_openai or is_named_openai_legacy:
             return self._validate_openai(token)
             
         return None

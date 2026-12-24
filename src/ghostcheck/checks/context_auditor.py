@@ -49,18 +49,20 @@ class ContextAuditor:
             self.example_keywords.extend(custom_example)
         
     def _is_doc_file(self, filename: str) -> bool:
-        doc_exts = ['.md', '.mdc', '.txt', '.rst']
-        filename_lower = filename.lower()
-        if any(filename_lower.endswith(ext) for ext in doc_exts):
-            return True
-            
-        # Ensure we don't treat code files (e.g. rules.py) as documentation
-        source_exts = ['.py', '.js', '.ts', '.jsx', '.tsx', '.go', '.java', '.kt', '.php', '.rb', '.cs', '.swift', '.cpp', '.c', '.h', '.sh', '.bat', '.ps1', '.sql']
-        ext = os.path.splitext(filename_lower)[1]
-        if ext in source_exts:
+        if not filename or not isinstance(filename, str):
             return False
-            
-        if "readme" in filename_lower or "rules" in filename_lower:
+        basename = os.path.basename(filename.replace("\\", "/")).lower()
+        doc_exts = ('.md', '.mdc', '.txt', '.rst')
+        if any(basename.endswith(ext) for ext in doc_exts):
+            return True
+
+        # Only treat extensionless README/RULES files as docs; NEVER treat .rules, .cursorrules,
+        # .windsurfrules, .env, .json, .yml, .yaml, .tf, .xml, or files under /rules/ directories as docs.
+        _, ext = os.path.splitext(basename)
+        if ext:
+            return False
+
+        if basename.startswith("readme") or basename == "rules":
             return True
         return False
 

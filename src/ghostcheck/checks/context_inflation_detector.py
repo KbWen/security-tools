@@ -81,7 +81,8 @@ class ContextInflationDetector(BaseScannerPlugin):
 
         # 1. Invisible Character Flooding Detection
         # Combined Unicode range class to eliminate expensive alternation backtracking (including Hangul Fillers)
-        zw_chars_class = r'[\u200b-\u200f\ufeff\u202a-\u202e\u2060-\u2069\u180e\u00ad\ufe00-\ufe0f\u200a\u202f\u205f\u3000\u3164\u115f\u1160\U000e0020-\U000e007f\U000e0100-\U000e01ef\U0001d173-\U0001d17a]'
+        # Excludes legitimate CJK full-width space (\u3000) and emoji variation selectors (\ufe00-\ufe0f)
+        zw_chars_class = r'[\u200b-\u200f\ufeff\u202a-\u202e\u2060-\u2069\u180e\u00ad\u200a\u202f\u205f\u3164\u115f\u1160\U000e0020-\U000e007f\U000e0100-\U000e01ef\U0001d173-\U0001d17a]'
         
         consecutive_zw_match = re.search(zw_chars_class + r'{51,}', content)
         if consecutive_zw_match:
@@ -171,9 +172,11 @@ class ContextInflationDetector(BaseScannerPlugin):
                                     is_cjk_phrase = any(cjk_regex.match(char) for char in phrase_str)
                                     if not is_cjk_phrase:
                                         if n == 1 and all(len(w) < 3 for w in words[i : i + n]):
+                                            run_count = 1
                                             i += 1
                                             continue
                                         elif n > 1 and all(len(w) < 2 for w in words[i : i + n]):
+                                            run_count = 1
                                             i += 1
                                             continue
 
@@ -209,7 +212,7 @@ class ContextInflationDetector(BaseScannerPlugin):
                         continue
                     
                     # Strip comment prefixes to analyze repeated text inside comments (including SQL comments '--')
-                    comment_stripped = re.sub(r'^(#|//|/\*|\*|-->|rem|::|--)\s*', '', line_stripped).strip()
+                    comment_stripped = re.sub(r'^(?:#|//|/\*|\*|-->|\brem\b|::|--)\s*', '', line_stripped, flags=re.IGNORECASE).strip()
                     # Strip comment suffixes (e.g. trailing */ or -->)
                     comment_stripped = re.sub(r'\s*(\*/|-->)$', '', comment_stripped).strip()
                     if not comment_stripped:

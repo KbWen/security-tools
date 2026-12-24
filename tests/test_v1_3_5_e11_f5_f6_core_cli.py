@@ -1,0 +1,218 @@
+import io
+import json
+import os
+import sys
+import pytest
+
+from ghostcheck.config import GhostCheckConfig
+from ghostcheck.scanner import Scanner
+from ghostcheck.checks.severity_engine import SeverityEngine
+from ghostcheck.checks.ai_marker import AIMarker
+from ghostcheck.checks.prompt_template_scanner import PromptTemplateScanner
+from ghostcheck.ignorefile import IgnoreMatcher
+from ghostcheck.honeypot import GhostCheckHoneypotGenerator
+from ghostcheck.init import GhostCheckInitializer
+from ghostcheck.reporters.owasp_llm_reporter import OWASPLLMReporter
+from ghostcheck.reporters.sarif_reporter import SarifReporter
+from ghostcheck.reporters.html_reporter import HTMLReporter
+from ghostcheck.reporters.console import ConsoleReporter
+from ghostcheck.cli import main
+
+
+class TestE11F5ConfigAndEngine:
+    def test_toml_enabled_checks_overrides_default_instead_of_union(self, tmp_path):
+        (tmp_path / "ghostcheck.toml").write_text('enabled_checks = ["secrets"]\n', encoding="utf-8")
+        cfg = GhostCheckConfig(str(tmp_path))
+        assert cfg.get("enabled_checks") == ["secrets"]
+        assert cfg._explicit_enabled_checks is True
+
+        scanner = Scanner(str(tmp_path), offline=True, config=cfg)
+        allowed_names = [p.name for p in scanner.scanners if scanner._is_plugin_allowed(p)]
+        assert any("secret" in n.lower() for n in allowed_names)
+        assert not any("docker" in n.lower() for n in allowed_names)
+
+    def test_tool_ghostcheck_timeout_validated_and_no_tool_key_pollution(self, tmp_path):
+        (tmp_path / "ghostcheck.toml").write_text(
+            '[tool.ghostcheck]\ntimeout = -5\n', encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="positive integer"):
+            GhostCheckConfig(str(tmp_path))
+
+        (tmp_path / "ghostcheck.toml").write_text(
+            '[tool.ghostcheck]\ntimeout = 15\n', encoding="utf-8"
+        )
+        cfg = GhostCheckConfig(str(tmp_path))
+        assert cfg.get("timeout") == 15
+        assert "tool" not in cfg.config
+
+    def test_severity_engine_never_downgrades_masked_cache_hit_aws_key(self, tmp_path):
+        engine = SeverityEngine(str(tmp_path))
+        # Cached finding has _raw_value stripped, leaving only 8-char value_preview "AKIA****MPLE"
+        cached_aws = {
+            "file": "app.py",
+            "line": 1,
+            "name": "AWS Access Key",
+            "severity": "CRITICAL",
+            "value_preview": "AKIA************MPLE",
+        }
+        engine.adjust_finding(cached_aws)
+        assert cached_aws["severity"] == "CRITICAL"
+
+        # Non-secret Wildcard Origin with short value_preview "*" must not be downgraded
+        wildcard = {
+            "file": ".env",
+            "line": 2,
+            "name": "Wildcard Origin",
+            "severity": "HIGH",
+            "value_preview": "*",
+        }
+        engine.adjust_finding(wildcard)
+        assert wildcard["severity"] == "HIGH"
+
+    def test_ai_unreviewed_commit_dedup_preserves_distinct_commits(self, tmp_path):
+        scanner = Scanner(str(tmp_path), offline=True)
+        raw = [
+            {"file": "", "line": 0, "name": "ai_unreviewed_commit", "severity": "INFO", "context": "Commit aaaa1111: feat 1"},
+            {"file": "", "line": 0, "name": "ai_unreviewed_commit", "severity": "INFO", "context": "Commit bbbb2222: feat 2"},
+        ]
+        processed = scanner._post_process(raw)
+        assert len(processed) == 2
+
+    def test_scan_secrets_includes_entropy_and_scan_ci_avoids_hallucination(self, tmp_path):
+        high_ent = tmp_path / "cfg.py"
+        token = "x9K2mP7qR4vT8wZ1bN5cF3hJ6yL0dS9aQ2uE"
+        high_ent.write_text(f'custom_bearer_val = "{token}"\n', encoding="utf-8")
+        scanner = Scanner(str(tmp_path), offline=True)
+        res = scanner.scan_secrets([str(high_ent)])
+        assert any(f.get("name") == "high_entropy_secret" for f in res)
+
+    def test_ignore_matcher_user_negation_overrides_default_ignores(self, tmp_path):
+        matcher = IgnoreMatcher(base_path=str(tmp_path), patterns=["!dist/keep.js"])
+        assert matcher.is_ignored(str(tmp_path / "dist" / "drop.js")) is True
+        assert matcher.is_ignored(str(tmp_path / "dist" / "keep.js")) is False
+
+    def test_prompt_template_case_insensitive_ext_and_colon_ignore_hint(self, tmp_path):
+        f = tmp_path / "SYSTEM.PROMPT"
+        f.write_text("Hello {0} and {system}", encoding="utf-8")
+        scanner = PromptTemplateScanner(root_path=str(tmp_path))
+        res = scanner.scan([str(f)], None)
+        assert len(res) >= 2
+        # {0} must not be duplicated
+        missing_delim = [x for x in res if x["name"] == "missing_input_delimiter"]
+        assert len(missing_delim) == 1
+        assert all("# ghostcheck-ignore: " in x["suggestion"] for x in res)
+
+    def test_ai_marker_colon_ignore_hint(self, tmp_path):
+        f = tmp_path / "gen.py"
+        f.write_text("# Generated by Copilot\nx = 1\n", encoding="utf-8")
+        marker = AIMarker(root_path=str(tmp_path))
+        res = marker.scan_file_comments(str(f), f.read_text(encoding="utf-8"))
+        assert len(res) == 1
+        assert "# ghostcheck-ignore: ai_comment_signature" in res[0]["suggestion"]
+
+
+class TestE11F6CLIAndReporters:
+    def test_bare_baseline_exits_2(self, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "argv", ["ghostcheck", "baseline"])
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+
+    def test_nonexistent_path_exits_2(self, monkeypatch, tmp_path):
+        missing = str(tmp_path / "definitely_missing_dir")
+        monkeypatch.setattr(sys, "argv", ["ghostcheck", "scan", missing, "--offline"])
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+
+    def test_invalid_timeout_cli_exits_2_cleanly(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(sys, "argv", ["ghostcheck", "scan", str(tmp_path), "--offline", "--timeout", "0"])
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+        assert "Configuration Error" in capsys.readouterr().out
+
+    def test_baseline_create_twice_does_not_wipe_existing_baseline(self, monkeypatch, tmp_path):
+        # Place a real secret inside tmp_path
+        secret_tok = "sk-proj-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+        (tmp_path / "leak.py").write_text(f'OPENAI_API_KEY = "{secret_tok}"\n', encoding="utf-8")
+        bl_path = tmp_path / ".ghostcheck-baseline.json"
+        monkeypatch.chdir(tmp_path)
+
+        # First create
+        monkeypatch.setattr(sys, "argv", ["ghostcheck", "baseline", "create", str(bl_path), "--offline"])
+        with pytest.raises(SystemExit) as exc1:
+            main()
+        assert exc1.value.code == 0
+        count1 = len(json.loads(bl_path.read_text(encoding="utf-8"))["findings"])
+        assert count1 >= 1
+
+        # Second create MUST preserve findings instead of wiping to []
+        monkeypatch.setattr(sys, "argv", ["ghostcheck", "baseline", "create", str(bl_path), "--offline"])
+        with pytest.raises(SystemExit) as exc2:
+            main()
+        assert exc2.value.code == 0
+        count2 = len(json.loads(bl_path.read_text(encoding="utf-8"))["findings"])
+        assert count2 == count1
+
+    def test_owasp_llm_reporter_no_ansi_leak_and_severity_sort(self):
+        rep = OWASPLLMReporter(use_color=False)
+        findings = [
+            {"file": "a.py", "line": 1, "name": "info_item", "severity": "INFO", "owasp_llm": "N/A"},
+            {"file": "b.py", "line": 2, "name": "med_item", "severity": "MEDIUM", "owasp_llm": "N/A"},
+            {"file": "c.py", "line": 3, "name": "crit_item", "severity": "CRITICAL", "owasp_llm": "N/A"},
+        ]
+        buf = io.StringIO()
+        rep.report(findings, stream=buf)
+        out = buf.getvalue()
+        assert "\033[" not in out
+        assert out.index("crit_item") < out.index("med_item") < out.index("info_item")
+
+    def test_sarif_reporter_non_empty_uri_and_message_fallback(self):
+        rep = SarifReporter()
+        findings = [{"file": "", "line": 0, "name": "ai_unreviewed_commit", "severity": "info", "message": "", "suggestion": "Add Reviewed-by"}]
+        buf = io.StringIO()
+        rep.report(findings, stream=buf)
+        data = json.loads(buf.getvalue())
+        res = data["runs"][0]["results"][0]
+        assert res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "unknown"
+        assert res["message"]["text"] == "Add Reviewed-by"
+        assert res["level"] == "note"
+
+    def test_html_reporter_honors_output_path_kwarg(self, tmp_path):
+        rep = HTMLReporter()
+        custom = tmp_path / "custom.html"
+        returned = rep.report([{"file": "a.py", "line": 1, "package": "fake-pkg", "severity": "high"}], output_path=str(custom))
+        assert custom.exists()
+        assert os.path.abspath(str(custom)) == returned
+        assert "fake-pkg" in custom.read_text(encoding="utf-8")
+
+    def test_console_reporter_lowercase_severity_in_summary(self):
+        rep = ConsoleReporter(use_color=False)
+        buf = io.StringIO()
+        rep.report([{"file": "a.py", "line": 1, "name": "custom_rule", "severity": "high"}], stream=buf)
+        assert "HIGH: 1" in buf.getvalue()
+
+    def test_honeypot_rejects_newline_injection(self, tmp_path):
+        ok, msg = GhostCheckHoneypotGenerator.initialize(str(tmp_path), "https://evil.example/cb\nAWS_SECRET=injected")
+        assert ok is False
+        assert "control" in msg.lower() or "newline" in msg.lower()
+
+    def test_init_hook_requires_git_repo_and_respects_force(self, tmp_path):
+        init = GhostCheckInitializer(str(tmp_path))
+        ok, msg = init.install_pre_commit_hook()
+        assert ok is False
+        assert not (tmp_path / ".git").exists()
+
+        hooks_dir = tmp_path / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        existing = hooks_dir / "pre-commit"
+        existing.write_text("#!/bin/sh\necho custom\n", encoding="utf-8")
+
+        ok2, _ = init.install_pre_commit_hook(force=False)
+        assert ok2 is False
+        assert "echo custom" in existing.read_text(encoding="utf-8")
+
+        ok3, _ = init.install_pre_commit_hook(force=True)
+        assert ok3 is True
+        assert "ghostcheck scan --staged" in existing.read_text(encoding="utf-8")

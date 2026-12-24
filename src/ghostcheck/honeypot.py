@@ -52,9 +52,11 @@ class GhostCheckHoneypotGenerator:
         if not url:
             return False, "Error: CanaryToken URL is required."
         
-        # Validate URL format to prevent injection
+        # Validate URL format to prevent injection (block newlines and control chars)
         if not url.startswith(('http://', 'https://')):
             return False, "Error: CanaryToken URL must start with http:// or https://"
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+            return False, "Error: CanaryToken URL contains invalid control characters or newlines."
 
         target_abs = os.path.abspath(target_path)
         if not os.path.exists(target_abs):

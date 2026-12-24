@@ -59,10 +59,14 @@ class PrivilegeAuditor(BaseScannerPlugin):
         if not isinstance(val, str):
             return False
         val_lower = val.lower().strip()
-        if val_lower in ["/", "~", "c:\\", "c:/", "c:\\users", "c:/users"]:
+        if not val_lower:
+            return False
+        if val_lower in ("/", "~", "$home", "%userprofile%"):
             return True
-        norm_val = val_lower.replace('\\', '/')
-        if norm_val in ["/users", "/home", "/root", "/etc", "/var"]:
+        norm_val = val_lower.replace('\\', '/').rstrip('/')
+        if not norm_val:
+            return True
+        if norm_val in ("~", "/users", "/home", "/root", "/etc", "/var", "$home", "%userprofile%") or re.match(r'^[a-z]:(?:/users)?$', norm_val):
             return True
         parts = [p for p in norm_val.split('/') if p]
         if '..' in parts:
@@ -87,7 +91,7 @@ class PrivilegeAuditor(BaseScannerPlugin):
     def scan_file(self, file_path, content):
         findings = []
         path_lower = file_path.replace('\\', '/').lower()
-        filename = os.path.basename(file_path)
+        filename = os.path.basename(file_path).lower()
         lines = content.splitlines()
 
         # 1. GitHub Workflows Check
@@ -101,18 +105,21 @@ class PrivilegeAuditor(BaseScannerPlugin):
 
             for i, line in enumerate(lines):
                 line_strip = line.strip()
+                if not line_strip or line_strip.startswith('#'):
+                    continue
+                code_part = line.split('#', 1)[0]
                 if line_strip.startswith('permissions:'):
                     has_permissions_block = True
                 
-                if 'pull_request_target' in line:
+                if 'pull_request_target' in code_part:
                     has_pr_target = True
                     pr_target_line = i + 1
 
                 # Check write scopes
-                if re.search(r'(actions|checks|deployments|issues|packages|pages|pull-requests|repository-projects|statuses|security-events|contents):\s*write', line, re.IGNORECASE):
+                if re.search(r'(actions|checks|deployments|issues|packages|pages|pull-requests|repository-projects|statuses|security-events|contents|id-token|attestations|discussions):\s*write', code_part, re.IGNORECASE):
                     has_write_scope = True
                     write_scope_line = i + 1
-                if re.search(r'permissions:\s*write-all', line, re.IGNORECASE):
+                if re.search(r'permissions:\s*write-all', code_part, re.IGNORECASE):
                     has_write_scope = True
                     write_scope_line = i + 1
 
@@ -226,10 +233,9 @@ class PrivilegeAuditor(BaseScannerPlugin):
                              any(filename.endswith(ext) for ext in ['.html', '.vue', '.jsx', '.tsx', '.svelte'])
             
             for i, line in enumerate(lines):
-                # GPA-06: api_key_command_arg
+                # GPA-06: api_key_command_arg (iterate all keys so placeholders never mask a real key)
                 if self.cmd_arg_regex.search(line):
-                    api_key_match = self.api_key_regex.search(line)
-                    if api_key_match:
+                    for api_key_match in self.api_key_regex.finditer(line):
                         raw_key = api_key_match.group(1)
                         check_key = raw_key
                         for prefix in ["sk-proj-", "sk-ant-", "sk-", "AIzaSy"]:
@@ -247,10 +253,10 @@ class PrivilegeAuditor(BaseScannerPlugin):
                                 "context": masked_context,
                                 "_raw_value": raw_key
                             })
+                            break
 
-                # GPA-07: api_key_hardcoded
-                match = self.api_key_regex.search(line)
-                if match:
+                # GPA-07: api_key_hardcoded (iterate all keys on line)
+                for match in self.api_key_regex.finditer(line):
                     raw_key = match.group(1)
                     check_key = raw_key
                     for prefix in ["sk-proj-", "sk-ant-", "sk-", "AIzaSy"]:
@@ -282,6 +288,7 @@ class PrivilegeAuditor(BaseScannerPlugin):
                             "context": masked_context,
                             "_raw_value": raw_key
                         })
+                    break
 
         return findings
 

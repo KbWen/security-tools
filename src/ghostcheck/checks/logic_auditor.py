@@ -18,7 +18,15 @@ class LogicAuditor(BaseScannerPlugin):
 
     def scan(self, files: List[str], config: Any) -> List[Dict]:
         findings = []
+        allowed_exts = (
+            '.py', '.pyw', '.js', '.ts', '.jsx', '.tsx', '.vue', '.svelte',
+            '.go', '.java', '.kt', '.dart', '.swift', '.php', '.rb', '.cs',
+            '.cpp', '.c', '.h', '.yaml', '.yml', '.toml', '.ini', '.conf',
+            '.cfg', '.sh', '.bash', '.ps1', '.json'
+        )
         for file_path in files:
+            if not file_path.lower().endswith(allowed_exts):
+                continue
             try:
                 with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
                     content = f.read()

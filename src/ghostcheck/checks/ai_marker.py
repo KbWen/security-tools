@@ -14,6 +14,7 @@ class AIMarker(BaseScannerPlugin):
         self.root_path = os.path.realpath(root_path) if root_path else os.getcwd()
         self._git_scanned = False
         self._git_lock = threading.Lock()
+        self.skip_git_in_file_scan = False
 
     @property
     def name(self) -> str:
@@ -25,8 +26,10 @@ class AIMarker(BaseScannerPlugin):
 
     def _is_safe_path(self, file_path: str) -> bool:
         try:
-            abs_path = os.path.normpath(os.path.realpath(file_path))
-            root_abs = os.path.normpath(self.root_path)
+            abs_path = os.path.normcase(os.path.normpath(os.path.realpath(file_path)))
+            root_abs = os.path.normcase(os.path.normpath(os.path.realpath(self.root_path)))
+            if not os.path.isdir(root_abs):
+                root_abs = os.path.dirname(root_abs)
             return os.path.commonpath([root_abs, abs_path]) == root_abs
         except (ValueError, OSError):
             return False
@@ -53,9 +56,9 @@ class AIMarker(BaseScannerPlugin):
             except Exception as e:
                 logger.debug("Error reading source file %s in AIMarker: %s", file_path, e)
 
-        # 2. Programmatically audit Git history (once per scan invocation)
-        # Protect with thread lock to avoid race conditions in parallel scans
-        if not self._git_scanned:
+        # 2. Programmatically audit Git history (once per standalone scan invocation;
+        # when orchestrated by Scanner, repo-level git audit runs outside per-file cache)
+        if not self.skip_git_in_file_scan and not self._git_scanned:
             with self._git_lock:
                 if not self._git_scanned:
                     findings.extend(self.scan_git_history())
@@ -108,7 +111,7 @@ class AIMarker(BaseScannerPlugin):
                         "line": line_num,
                         "name": "ai_comment_signature",
                         "severity": "INFO",
-                        "suggestion": f"This code block is marked as generated or assisted by {tool}. Verify that proper human review has been performed. If this is a discussion or false positive, rephrase the comment or add inline comment '# ghostcheck-ignore ai_comment_signature'.",
+                        "suggestion": f"This code block is marked as generated or assisted by {tool}. Verify that proper human review has been performed. If this is a discussion or false positive, rephrase the comment or add inline comment '# ghostcheck-ignore: ai_comment_signature'.",
                         "context": snippet
                     })
 
@@ -134,7 +137,7 @@ class AIMarker(BaseScannerPlugin):
                         "line": line_num,
                         "name": name,
                         "severity": "INFO",
-                        "suggestion": f"This code block is marked as generated or assisted by {tool}. Verify that proper human review has been performed. If this is a discussion or false positive, rephrase the comment or add inline comment '# ghostcheck-ignore ai_comment_signature'.",
+                        "suggestion": f"This code block is marked as generated or assisted by {tool}. Verify that proper human review has been performed. If this is a discussion or false positive, rephrase the comment or add inline comment '# ghostcheck-ignore: ai_comment_signature'.",
                         "context": line.strip()
                     })
                     break

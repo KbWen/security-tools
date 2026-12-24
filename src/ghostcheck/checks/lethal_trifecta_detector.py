@@ -210,7 +210,7 @@ class TrifectaVisitor(ast.NodeVisitor):
             'socket.socket', 'socket.create_connection', 'aiohttp.ClientSession'
         ]
         private_shorts = [
-            'open', 'connect', 'MongoClient', 'getenv', 'copy', 'listdir',
+            'open', 'connect', 'MongoClient', 'getenv', 'listdir',
             'read_text', 'read_bytes', 'walk', 'create_engine', 'getline',
             'socket', 'create_connection', 'ClientSession'
         ]
@@ -327,7 +327,7 @@ class TrifectaVisitor(ast.NodeVisitor):
                     "file": self.file_path,
                     "line": start_line,
                     "name": "Elevated Agent Privilege",
-                    "severity": "WARNING",
+                    "severity": "MEDIUM",
                     "message": f"Elevated attack surface in {scope['name']}. Two core agent capabilities are present in the same scope.",
                     "suggestion": "Ensure the agent's privilege is restricted and access boundaries are audited."
                 })
@@ -423,7 +423,7 @@ class JsTrifectaVisitor:
                     "file": self.file_path,
                     "line": start_line,
                     "name": "Elevated Agent Privilege",
-                    "severity": "WARNING",
+                    "severity": "MEDIUM",
                     "message": f"Elevated attack surface in {scope['name']}. Two core agent capabilities are present in the same scope.",
                     "suggestion": "Ensure the agent's privilege is restricted and access boundaries are audited."
                 })
@@ -491,7 +491,7 @@ class JsTrifectaVisitor:
             line_val = self._get_line(node)
             
             # Category A: Private Data Access
-            if any(x in callee_str for x in ['readFile', 'readFileSync', 'connect', 'MongoClient']) or callee_str in ['open', 'require'] or (callee_str.startswith('fs.') and not callee_str.endswith('Sync')):
+            if any(x in callee_str for x in ['readFile', 'readFileSync', 'connect', 'MongoClient']) or callee_str == 'open' or (callee_str.startswith('fs.') and not callee_str.endswith('Sync')):
                 self.add_capability("private_data", line_val, f"Call to private data API: {callee_str}()")
             
             # Category B: Untrusted Input

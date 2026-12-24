@@ -69,9 +69,16 @@ class VulnScanner(BaseScannerPlugin):
             if not os.path.exists(self.cache_dir):
                 os.makedirs(self.cache_dir, exist_ok=True)
             tmp_file = f"{self.cache_file}.tmp.{os.getpid()}.{threading.get_ident()}"
-            with open(tmp_file, 'w', encoding='utf-8') as f:
-                json.dump(self.cache, f, separators=(',', ':'))
-            os.replace(tmp_file, self.cache_file)
+            try:
+                with open(tmp_file, 'w', encoding='utf-8') as f:
+                    json.dump(self.cache, f, separators=(',', ':'))
+                os.replace(tmp_file, self.cache_file)
+            finally:
+                if os.path.exists(tmp_file):
+                    try:
+                        os.unlink(tmp_file)
+                    except OSError:
+                        pass
         except (IOError, OSError) as e:
             logger.debug(f"Failed to save OSV cache: {e}")
 
@@ -237,13 +244,16 @@ class VulnScanner(BaseScannerPlugin):
                         ver_lower.startswith('file:') or
                         ver_lower.startswith('link:') or
                         ver_lower.startswith('portal:') or
+                        ver_lower.startswith('npm:') or
                         ver_lower.startswith('git+') or
                         ver_lower.startswith('github:') or
                         '://' in ver_lower or
                         ver_lower in ('*', 'latest', 'next')):
                         continue
-                    # Clean version (strip ^, ~)
-                    clean_version = version.lstrip('^~<>=').split(' ')[0]
+                    # Clean version (handle spaces after operators like ">= 1.0.0")
+                    clean_version = version.strip().lstrip('^~<>=').strip().split(' ')[0]
+                    if not clean_version:
+                        continue
                     res = self._query_osv(name, clean_version, "npm")
                     if res and 'vulns' in res:
                         for v in res['vulns']:

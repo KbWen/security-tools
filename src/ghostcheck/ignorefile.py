@@ -5,9 +5,8 @@ import logging
 logger = logging.getLogger(__name__)
 
 class IgnoreMatcher:
-    def __init__(self, ignore_file_path=None, base_path=None, patterns=None):
-        self.patterns = list(patterns) if patterns else []
-        # AC-H5: 預設忽略二進位快取、編譯產物、套件與版本控制目錄
+    def __init__(self, ignore_file_path=None, base_path=None, patterns=None, use_defaults=True):
+        # AC-H5: Default ignores FIRST so user exclude_patterns / negations (!dist/...) can override them
         default_ignores = [
             '__pycache__/', '*.pyc', '*.pyo', '*.pyd',
             '.git/', '.svn/', '.hg/',
@@ -17,9 +16,11 @@ class IgnoreMatcher:
             '.DS_Store', 'Thumbs.db',
             '.ghostcheckbaseline', '.ghostcheck-baseline.json', '.ghostcheckignore'
         ]
-        for p in default_ignores:
-            if p not in self.patterns:
-                self.patterns.append(p)
+        self.patterns = list(default_ignores) if use_defaults else []
+        if patterns:
+            for p in patterns:
+                if p not in self.patterns:
+                    self.patterns.append(p)
                 
         self.base_path = os.path.realpath(base_path) if base_path else None
         self.base_path_norm = os.path.normcase(self.base_path) if self.base_path else None

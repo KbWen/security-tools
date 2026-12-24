@@ -38,7 +38,7 @@ def execute_safe_tool(user_query):
     
     findings = checker.scan([str(f)], config=None)
     assert any(fnd["name"] == "Elevated Agent Privilege" for fnd in findings)
-    assert any(fnd["severity"] == "WARNING" for fnd in findings)
+    assert any(fnd["severity"] == "MEDIUM" for fnd in findings)
 
 def test_capability_registered(tmp_path):
     checker = LethalTrifectaDetector()
@@ -179,5 +179,5 @@ function execute_safe_tool(user_query) {
 """)
     findings = checker.scan([str(f)], config=None)
     assert any(fnd["name"] == "Elevated Agent Privilege" for fnd in findings)
-    assert any(fnd["severity"] == "WARNING" for fnd in findings)
+    assert any(fnd["severity"] == "MEDIUM" for fnd in findings)
 

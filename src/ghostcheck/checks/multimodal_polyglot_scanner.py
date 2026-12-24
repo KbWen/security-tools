@@ -202,19 +202,40 @@ class MultimodalPolyglotScanner(BaseScannerPlugin):
                 "context": f"Header bytes: {header[:16]!r}"[:120],
             })
 
-        # d) True image with appended polyglot
+        # d) True image with appended polyglot (walk structural IEND / first EOI instead of rfind to defeat fake-trailer bypass)
+        polyglot_trailer_sigs = (b'PK\x03\x04', b'\x7fELF', b'#!/bin/', b'#!/usr/bin/env')
         if not polyglot_mismatch:
-            # PNG trailer check
+            # PNG trailer check: locate real IEND chunk structurally, fallback to first IEND needle
             if data.startswith(b'\x89PNG\r\n\x1a\n'):
-                iend_needle = b'IEND\xaeB`\x82'
-                idx = data.rfind(iend_needle)
-                if idx != -1:
-                    trailing = data[idx + len(iend_needle):]
-                else:
-                    iend_pos = data.rfind(b'IEND')
-                    trailing = data[iend_pos + 8:] if (iend_pos != -1 and iend_pos + 8 <= len(data)) else b''
+                trailing = b''
+                png_off = 8
+                png_chunks = 0
+                found_structural_iend = False
+                while png_off + 8 <= len(data) and png_chunks < MAX_PNG_CHUNKS:
+                    png_chunks += 1
+                    try:
+                        c_len, c_type = struct.unpack('>I4s', data[png_off:png_off + 8])
+                    except struct.error:
+                        break
+                    chunk_end = png_off + 12 + c_len
+                    if chunk_end > len(data):
+                        break
+                    if c_type == b'IEND':
+                        trailing = data[chunk_end:]
+                        found_structural_iend = True
+                        break
+                    png_off = chunk_end
 
-                if any(sig in trailing for sig in (b'PK\x03\x04', b'\x7fELF', b'#!/bin/')):
+                if not found_structural_iend:
+                    iend_needle = b'IEND\xaeB`\x82'
+                    idx = data.find(iend_needle, 8)
+                    if idx != -1:
+                        trailing = data[idx + len(iend_needle):]
+                    else:
+                        iend_pos = data.find(b'IEND', 8)
+                        trailing = data[iend_pos + 8:] if (iend_pos != -1 and iend_pos + 8 <= len(data)) else b''
+
+                if any(sig in trailing for sig in polyglot_trailer_sigs):
                     findings.append({
                         "file": file_path,
                         "line": 1,
@@ -224,12 +245,37 @@ class MultimodalPolyglotScanner(BaseScannerPlugin):
                         "context": f"Appended trailer: {trailing[:32]!r}"[:120],
                     })
 
-            # JPEG trailer check
+            # JPEG trailer check: walk segments past SOS (0xDA) then find first EOI (\xff\xd9)
             elif data.startswith(b'\xff\xd8'):
-                eoi_pos = data.rfind(b'\xff\xd9')
+                jpos = 2
+                sos_pos = -1
+                while jpos < len(data):
+                    while jpos < len(data) and data[jpos] == 0xFF:
+                        jpos += 1
+                    if jpos >= len(data):
+                        break
+                    marker = data[jpos]
+                    jpos += 1
+                    if marker == 0xDA:  # Start of Scan
+                        sos_pos = jpos
+                        break
+                    if marker == 0xD9:  # EOI before SOS
+                        sos_pos = jpos - 2
+                        break
+                    if (0xD0 <= marker <= 0xD7) or marker == 0x01:
+                        continue
+                    if jpos + 2 > len(data):
+                        break
+                    seg_len = struct.unpack('>H', data[jpos:jpos + 2])[0]
+                    if seg_len < 2 or jpos + seg_len > len(data):
+                        break
+                    jpos += seg_len
+
+                search_from = sos_pos if sos_pos != -1 else 2
+                eoi_pos = data.find(b'\xff\xd9', search_from)
                 if eoi_pos != -1:
                     trailing = data[eoi_pos + 2:]
-                    if any(sig in trailing for sig in (b'PK\x03\x04', b'\x7fELF', b'#!/bin/')):
+                    if any(sig in trailing for sig in polyglot_trailer_sigs):
                         findings.append({
                             "file": file_path,
                             "line": 1,
@@ -644,6 +690,10 @@ class MultimodalPolyglotScanner(BaseScannerPlugin):
                 pos = end + len(close_tag)
 
         # 2. Single linear O(N) tag-walker with inherited hidden state for container/text tags
+        # Fast O(N) C-level short-circuit: skip tag-walker if no <text>/<tspan> exists in content
+        if 'text' not in content_lower and 'tspan' not in content_lower:
+            return
+
         container_and_text_tags = {
             'svg', 'g', 'defs', 'a', 'switch', 'symbol',
             'marker', 'mask', 'clippath', 'pattern', 'foreignobject',

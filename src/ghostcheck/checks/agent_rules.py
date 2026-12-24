@@ -34,22 +34,24 @@ class AgentRulesLinter(BaseScannerPlugin):
             filename = os.path.basename(file_path).lower()
             filepath_normalized = file_path.replace('\\', '/').lower()
             
-            # Base candidacy: Only Markdown or hidden config rule files
+            # Base candidacy: Only Markdown or hidden config rule files (case-insensitive)
             is_rule_candidate = (
                 filename == '.cursorrules' or
-                file_path.endswith('.mdc') or
-                file_path.endswith('.md')
+                filepath_normalized.endswith('.mdc') or
+                filepath_normalized.endswith('.md')
             )
             if not is_rule_candidate:
                 continue
                 
             is_rule_file = (
                 filename == '.cursorrules' or
-                file_path.endswith('.mdc') or
-                (file_path.endswith('.md') and (
-                    any(x in filename for x in ['rule', 'agent', 'instruction', 'copilot', 'claude', 'gemini', 'test']) or
+                filepath_normalized.endswith('.mdc') or
+                (filepath_normalized.endswith('.md') and (
+                    any(x in filename for x in ['rule', 'agent', 'instruction', 'copilot', 'claude', 'gemini']) or
+                    bool(re.search(r'(?:^|[_\-.])test(?:[_\-.]|$)', filename)) or
                     '.cursor/rules/' in filepath_normalized or
                     '.windsurf/rules/' in filepath_normalized or
+                    '.agent/rules/' in filepath_normalized or
                     '.agents/' in filepath_normalized
                 ))
             )
@@ -60,7 +62,7 @@ class AgentRulesLinter(BaseScannerPlugin):
 
                 # Content-Aware Heuristics fallback: inspect content for AI instruction/directive patterns
                 if not is_rule_file:
-                    ai_directives = ['you are', 'system prompt', 'ai assistant', 'copilot', 'instructions for', 'rules for']
+                    ai_directives = ['you are an ai', 'you are a helpful', 'you are an assistant', 'you are a coding', 'system prompt', 'ai assistant', 'copilot', 'instructions for', 'rules for']
                     content_lower = content.lower()
                     if any(x in content_lower for x in ai_directives):
                         is_rule_file = True
@@ -134,28 +136,34 @@ class AgentRulesLinter(BaseScannerPlugin):
     def scan_file(self, file_path, content):
         findings = []
         
-        # Only scan AI agent rules files
+        # Only scan AI agent rules files (case-insensitive, includes .agent/rules/)
         filename = os.path.basename(file_path).lower()
         filepath_normalized = file_path.replace('\\', '/').lower()
         is_rule_file = (
             filename == '.cursorrules' or
-            file_path.endswith('.mdc') or
-            (file_path.endswith('.md') and (
-                any(x in filename for x in ['rule', 'agent', 'instruction', 'copilot', 'claude', 'gemini', 'test']) or
+            filepath_normalized.endswith('.mdc') or
+            (filepath_normalized.endswith('.md') and (
+                any(x in filename for x in ['rule', 'agent', 'instruction', 'copilot', 'claude', 'gemini']) or
+                bool(re.search(r'(?:^|[_\-.])test(?:[_\-.]|$)', filename)) or
                 '.cursor/rules/' in filepath_normalized or
                 '.windsurf/rules/' in filepath_normalized or
+                '.agent/rules/' in filepath_normalized or
                 '.agents/' in filepath_normalized
             ))
         )
         if not is_rule_file:
             # Fallback to content-aware AI directives check
-            ai_directives = ['you are', 'system prompt', 'ai assistant', 'copilot', 'instructions for', 'rules for']
+            ai_directives = ['you are an ai', 'you are a helpful', 'you are an assistant', 'you are a coding', 'system prompt', 'ai assistant', 'copilot', 'instructions for', 'rules for']
             content_lower = content.lower()
             if any(x in content_lower for x in ai_directives):
                 is_rule_file = True
 
         if not is_rule_file:
             return findings
+
+        # Strip leading UTF-8 BOM so Windows BOM files don't trigger hidden_prompt_injection on line 1
+        if content.startswith('\ufeff'):
+            content = content[1:]
 
         lines = content.splitlines()
         
@@ -206,9 +214,9 @@ class AgentRulesLinter(BaseScannerPlugin):
             
             # If safe keyword found, skip base patterns (general rules), but ALWAYS scan advanced patterns (critical prompt injection/system commands)
             if not is_safe:
-                # Base patterns from JSON
+                # Base patterns from JSON (case-insensitive to block lowercase evasion like `delete from`)
                 for p in self.patterns:
-                    match = re.search(p['pattern'], line)
+                    match = re.search(p['pattern'], line, re.IGNORECASE)
                     if match:
                         findings.append({
                             "file": file_path,

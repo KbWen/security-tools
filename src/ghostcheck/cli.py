@@ -18,6 +18,7 @@ def get_icon(icon_type, use_unicode=True):
         "warn": ("⚠️", "[WARN]"),
         "stats": ("📊", "[STATS]"),
         "info": ("ℹ️", "[INFO]"),
+        "tip": ("💡", "[TIP]"),
     }
     char, fallback = icons.get(icon_type, ("?", "?"))
     return char if use_unicode else fallback
@@ -51,8 +52,8 @@ def main():
     # parent parser for common scan arguments
     parent_parser = argparse.ArgumentParser(add_help=False)
     parent_parser.add_argument("--format", choices=["console", "json", "sarif", "html", "owasp-llm"], default="console", help="Output format")
-    parent_parser.add_argument("--severity", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"], help="Minimum severity threshold (overrides config)")
-    parent_parser.add_argument("--fail-on", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"], default="HIGH", help="Minimum severity threshold to trigger non-zero exit code (default: HIGH)")
+    parent_parser.add_argument("--severity", type=str.upper, choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"], help="Minimum severity threshold (overrides config)")
+    parent_parser.add_argument("--fail-on", type=str.upper, choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"], default="HIGH", help="Minimum severity threshold to trigger non-zero exit code (default: HIGH)")
     parent_parser.add_argument("--compact", action="store_true", help="Print findings in single-line compact format")
     parent_parser.add_argument("-q", "--quiet", action="store_true", help="Quiet mode: suppress banners and INFO/LOW advisories")
     parent_parser.add_argument("--preset", help="Use a framework-specific scan preset (e.g., next.js, flutter)")
@@ -169,7 +170,7 @@ def main():
             print(f"{get_icon('ok', use_unicode) if success_ci else get_icon('warn', use_unicode)} {msg_ci}")
             overall_ok = overall_ok and success_ci
         if overall_ok and getattr(args, "hook", False):
-            success_hook, msg_hook = initializer.install_pre_commit_hook()
+            success_hook, msg_hook = initializer.install_pre_commit_hook(force=args.force)
             print(f"{get_icon('ok', use_unicode) if success_hook else get_icon('warn', use_unicode)} {msg_hook}")
             overall_ok = overall_ok and success_hook
         sys.exit(0 if overall_ok else 1)
@@ -191,13 +192,25 @@ def main():
         sys.exit(0 if success else 1)
 
 
+    if args.command == "baseline" and not getattr(args, "baseline_cmd", None):
+        baseline_parser.print_help()
+        sys.exit(2)
+
     # Determine target and file list
     target_path = getattr(args, "path", ".")
     limit_files = None
 
+    if args.command in ("scan", "check-deps", "check-rules", "check-secrets") and not os.path.exists(target_path):
+        print(f"{get_icon('warn', use_unicode)} Error: Target path '{target_path}' does not exist.")
+        sys.exit(2)
+
     # Load configuration
-    config = GhostCheckConfig(target_path)
-    config.update_from_args(args)
+    try:
+        config = GhostCheckConfig(target_path)
+        config.update_from_args(args)
+    except ValueError as e:
+        print(f"{get_icon('warn', use_unicode)} Configuration Error: {e}")
+        sys.exit(2)
     
     if args.command == "scan":
         git_scanner = GitDiffScanner(target_path)
@@ -253,6 +266,8 @@ def main():
             ("rag_memory",        "Audit RAG corpora, persistent agent memory, and Vector DB metadata for poisoning"),
             ("multimodal_polyglot", "Detect polyglot magic-byte spoofing and PNG/JPEG/SVG hidden prompt injections"),
             ("env_egress",        "Audit subprocess LLM credential leakage and agent container network egress"),
+            ("firebase",          "Audit Firebase Firestore/Storage/RTDB security rules"),
+            ("agency",            "Audit excessive agency and destructive permissions in workflows and agent rules"),
         ]
         for name, desc in checks:
             print(f"  - {name:<18}: {desc}")
@@ -277,13 +292,15 @@ def main():
     pm = PluginManager()
     pm.load_builtins()
 
-    # Initialize scanner
+    # Initialize scanner (never pre-load existing baseline when creating a new baseline)
+    is_baseline_create = (args.command == "baseline" and args.baseline_cmd == "create")
     scanner = Scanner(
         target_path, 
         ignore_enabled=not args.no_ignore, 
         offline=config.get("offline", False),
         config=config,
-        baseline_path=args.baseline
+        baseline_path=None if is_baseline_create else args.baseline,
+        load_baseline=not is_baseline_create
     )
     
     try:
@@ -309,11 +326,11 @@ def main():
             print(f"{get_icon('ok', use_unicode)} Baseline created with {len(sanitized_findings)} findings at {args.output}")
             sys.exit(0)
 
-        # Filter by severity
+        # Filter by severity (case-insensitive)
         severity_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
-        threshold_name = args.severity or config.get("severity_threshold", "INFO")
+        threshold_name = str(args.severity or config.get("severity_threshold", "INFO")).upper()
         threshold = severity_order.get(threshold_name, 4)
-        findings = [f for f in findings if severity_order.get(f.get('severity', 'INFO'), 4) <= threshold]
+        findings = [f for f in findings if severity_order.get(str(f.get('severity') or 'INFO').upper(), 4) <= threshold]
         
         # Calculate score
         grade, score_val = scanner.scoring_engine.calculate_score(findings)
@@ -367,18 +384,19 @@ def main():
                 report_kwargs["output_path"] = args.output
             reporter.report(findings, stream=output_file, **report_kwargs)
             
+            footer_stream = output_file if output_file else sys.stdout
             # If console and we have cache hits
             if not getattr(args, 'quiet', False) and args.format == "console" and hasattr(scanner, 'cache_hits') and scanner.cache_hits > 0:
-                print(f"  ({scanner.cache_hits} files loaded from cache)")
+                print(f"  ({scanner.cache_hits} files loaded from cache)", file=footer_stream)
             
             # Summary footer for console (skip extra footer in compact or quiet mode as report handles it)
             if not getattr(args, 'quiet', False) and args.format == "console" and not getattr(args, 'compact', False):
                 # Assuming ConsoleReporter has _color, otherwise just print
                 color_func = getattr(reporter, '_color', lambda text, sev: text)
-                print(f"\n{get_icon('stats', use_unicode)} {color_func('Project Security Grade:', 'INFO')} {grade} ({score_val}/100)")
-                print(f"{get_icon('info', use_unicode)} Total findings: {len(findings)}")
+                print(f"\n{get_icon('stats', use_unicode)} {color_func('Project Security Grade:', 'INFO')} {grade} ({score_val}/100)", file=footer_stream)
+                print(f"{get_icon('info', use_unicode)} Total findings: {len(findings)}", file=footer_stream)
                 if len(findings) > 15 and (args.fail_on in ("MEDIUM", "INFO", "LOW")):
-                    print(f"💡 Tip: For CI pipelines, use --fail-on HIGH to focus on actionable security risks.")
+                    print(f"{get_icon('tip', use_unicode)} Tip: For CI pipelines, use --fail-on HIGH to focus on actionable security risks.", file=footer_stream)
 
             if findings and not args.soft_fail:
                 # Severity order mapping

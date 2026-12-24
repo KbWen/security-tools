@@ -264,8 +264,23 @@ def _is_dynamic_js_cmd(first_arg: str) -> bool:
     if first_arg.startswith("`") and "${" in first_arg:
         return True
     if (first_arg.startswith('"') and first_arg.endswith('"')) or (first_arg.startswith("'") and first_arg.endswith("'")):
-        if "+" in first_arg:
-            return True
+        # Only treat '+' as dynamic concatenation if it occurs OUTSIDE string quotes
+        quote = first_arg[0]
+        in_str = False
+        escape = False
+        for ch in first_arg:
+            if in_str:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == quote:
+                    in_str = False
+            else:
+                if ch == quote:
+                    in_str = True
+                elif ch == "+":
+                    return True
         return False
     if first_arg.startswith("`") and first_arg.endswith("`") and "${" not in first_arg:
         return False
@@ -273,6 +288,66 @@ def _is_dynamic_js_cmd(first_arg: str) -> bool:
         return True
     if "+" in first_arg:
         return True
+    return True
+
+
+_SENSITIVE_ENV_KEY_RE = re.compile(
+    r"(?:API_?KEY|SECRET|TOKEN|PASS(?:WORD|WD)?|CREDENTIAL|AUTH|PRIVATE_?KEY)",
+    re.IGNORECASE,
+)
+
+
+def _is_safe_environ_key_lookup(node: ast.AST, env_aliases: Optional[Set[str]] = None) -> bool:
+    """
+    Returns True if `node` only extracts a single non-sensitive key from os.environ
+    (e.g., os.environ["PATH"] or os.environ.get("PATH", "")).
+    """
+    aliases = env_aliases or set()
+
+    def _is_environ_ref(target: ast.AST) -> bool:
+        if isinstance(target, ast.Attribute) and target.attr == "environ":
+            return True
+        if isinstance(target, ast.Name) and (target.id == "environ" or target.id in aliases):
+            return True
+        return False
+
+    # Case 1: os.environ["PATH"]
+    if isinstance(node, ast.Subscript) and _is_environ_ref(node.value):
+        key_node = node.slice
+        if isinstance(key_node, ast.Constant) and isinstance(key_node.value, str):
+            return not bool(_SENSITIVE_ENV_KEY_RE.search(key_node.value))
+        return False
+
+    # Case 2: os.environ.get("PATH", "")
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "get"
+        and _is_environ_ref(node.func.value)
+        and node.args
+    ):
+        key_node = node.args[0]
+        if isinstance(key_node, ast.Constant) and isinstance(key_node.value, str):
+            return not bool(_SENSITIVE_ENV_KEY_RE.search(key_node.value))
+        return False
+
+    return False
+
+
+def _is_safe_explicit_env_allowlist(node: ast.AST, env_aliases: Optional[Set[str]] = None) -> bool:
+    """
+    Returns True if `node` is a dict literal allowlist with no **os.environ unpacking
+    and where any reference to os.environ is strictly a single safe key lookup (e.g. PATH).
+    """
+    if not isinstance(node, ast.Dict):
+        return False
+    for k, v in zip(node.keys, node.values):
+        # Dict unpacking (**os.environ or **env_copy) has k is None -> NOT safe
+        if k is None:
+            return False
+        if _references_environ(v, env_aliases):
+            if not _is_safe_environ_key_lookup(v, env_aliases):
+                return False
     return True
 
 
@@ -351,6 +426,9 @@ class EnvEgressGuard(BaseScannerPlugin):
                     filename_lower in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
                     or (filename_lower.startswith(("docker-compose.", "compose.")) and (filename_lower.endswith(".yml") or filename_lower.endswith(".yaml")))
                     or filename_lower == "devcontainer.json"
+                    or filename_lower == "dockerfile"
+                    or filename_lower.startswith("dockerfile.")
+                    or filename_lower.endswith(".dockerfile")
                 ):
                     findings.extend(self._scan_container(file_path, content))
 
@@ -402,14 +480,26 @@ class EnvEgressGuard(BaseScannerPlugin):
                     else:
                         from_imports[alias_name] = f"{mod}.{alias.name}" if mod else alias.name
 
-        # Track simple local variable assignments referencing os.environ
+        # Track local variable assignments referencing os.environ (including AnnAssign & multi-hop aliases)
         env_aliases: Set[str] = set()
+        assign_pairs: List[tuple] = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign):
                 for target in node.targets:
                     if isinstance(target, ast.Name):
-                        if _references_environ(node.value):
-                            env_aliases.add(target.id)
+                        assign_pairs.append((target.id, node.value))
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                assign_pairs.append((node.target.id, node.value))
+
+        for _ in range(8):
+            changed = False
+            for var_name, val_node in assign_pairs:
+                if var_name not in env_aliases and _references_environ(val_node, env_aliases):
+                    if not _is_safe_explicit_env_allowlist(val_node, env_aliases) and not _is_safe_environ_key_lookup(val_node, env_aliases):
+                        env_aliases.add(var_name)
+                        changed = True
+            if not changed:
+                break
 
         def resolve_func_name(func_node: ast.AST) -> str:
             if isinstance(func_node, ast.Name):
@@ -486,7 +576,7 @@ class EnvEgressGuard(BaseScannerPlugin):
                     is_env_none = isinstance(env_val, ast.Constant) and env_val.value is None
 
                     if not is_env_none:
-                        if _references_environ(env_val, env_aliases):
+                        if _references_environ(env_val, env_aliases) and not _is_safe_explicit_env_allowlist(env_val, env_aliases):
                             findings.append({
                                 "file": file_path,
                                 "line": lineno,
@@ -551,6 +641,11 @@ class EnvEgressGuard(BaseScannerPlugin):
         lines = content.splitlines()
 
         for match in call_pattern.finditer(content):
+            # Ignore function declarations (e.g., `function exec(cmd)` / `async function exec(cmd)`)
+            prefix_slice = content[max(0, match.start() - 32):match.start()]
+            if re.search(r"\bfunction\s*\*?\s*$", prefix_slice):
+                continue
+
             func_name = match.group(1)
             start_paren_idx = match.end() - 1
             call_line = content[:match.start()].count("\n") + 1
@@ -643,172 +738,251 @@ class EnvEgressGuard(BaseScannerPlugin):
 
             return findings
 
-        # Docker Compose check
-        host_network_directive_present = False
-        for idx, line in enumerate(lines):
-            stripped = line.strip()
-            if stripped.startswith("#") or not stripped:
-                continue
-            if re.search(r"network_mode:\s*[\"']?host[\"']?", stripped, re.IGNORECASE):
-                host_network_directive_present = True
-                if not _is_line_suppressed(line, "agent_egress_host_network"):
-                    findings.append({
-                        "file": file_path,
-                        "line": idx + 1,
-                        "name": "agent_egress_host_network",
-                        "severity": "CRITICAL",
-                        "message": "Docker Compose service specifies network_mode: host, granting autonomous agent full host network access.",
-                        "context": stripped[:120]
-                    })
+        is_compose = (
+            filename_lower in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+            or filename_lower.startswith(("docker-compose.", "compose."))
+            or re.search(r"^\s*services\s*:", content, re.MULTILINE) is not None
+        )
 
-        if not host_network_directive_present:
-            has_isolation = False
-            for line in lines:
+        if is_compose:
+            # 1. Parse top-level `networks:` definitions to identify `internal: true` networks
+            internal_networks: Set[str] = set()
+            net_section_idx = -1
+            for idx, line in enumerate(lines):
                 stripped = line.strip()
-                if stripped.startswith("#"):
+                if not stripped.startswith("#") and re.match(r"^networks\s*:", line):
+                    net_section_idx = idx
+                    break
+
+            if net_section_idx != -1:
+                net_indent = None
+                current_net: Optional[str] = None
+                for idx in range(net_section_idx + 1, len(lines)):
+                    line = lines[idx]
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    if not line.startswith((" ", "\t")):
+                        break
+                    cur_indent = len(line) - len(line.lstrip())
+                    m_net = re.match(r"^(\s+)([a-zA-Z0-9_.-]+)\s*:", line)
+                    if m_net and (net_indent is None or cur_indent == net_indent):
+                        net_indent = cur_indent
+                        current_net = m_net.group(2).lower()
+                        if re.search(r"\b(?:egress_firewall|egress-network|squid|egress-proxy)\b", current_net, re.IGNORECASE):
+                            internal_networks.add(current_net)
+                    elif current_net is not None and cur_indent > (net_indent or 0):
+                        if re.search(r"^\s*internal\s*:\s*true\b", line, re.IGNORECASE):
+                            internal_networks.add(current_net)
+
+            # 2. Parse service blocks under `services:`
+            services_line_idx = -1
+            for idx, line in enumerate(lines):
+                stripped = line.strip()
+                if not stripped.startswith("#") and re.match(r"^services\s*:", line):
+                    services_line_idx = idx
+                    break
+
+            services = []
+            svc_indent = None
+            search_start = services_line_idx + 1 if services_line_idx != -1 else 0
+
+            for idx in range(search_start, len(lines)):
+                line = lines[idx]
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
                     continue
-                if re.search(r"internal:\s*true", stripped, re.IGNORECASE):
-                    has_isolation = True
+                if services_line_idx != -1 and not line.startswith((" ", "\t")):
                     break
-                if re.search(r"network_mode:\s*[\"']?none[\"']?", stripped, re.IGNORECASE):
-                    has_isolation = True
-                    break
-                if re.search(r"\b(?:egress_firewall|egress-network|squid|egress-proxy)\b", stripped, re.IGNORECASE):
-                    has_isolation = True
-                    break
+                m = re.match(r"^(\s{2,4})([a-zA-Z0-9_-]+)\s*:", line)
+                if m:
+                    cur_indent = len(m.group(1))
+                    if svc_indent is None:
+                        svc_indent = cur_indent
+                    if cur_indent == svc_indent:
+                        svc_name = m.group(2).lower()
+                        services.append((idx, svc_name, cur_indent))
 
-            if not has_isolation:
-                is_compose = (
-                    filename_lower in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
-                    or filename_lower.startswith(("docker-compose.", "compose."))
-                    or re.search(r"^\s*services\s*:", content, re.MULTILINE) is not None
-                )
+            if not services:
+                for idx, line in enumerate(lines):
+                    stripped = line.strip()
+                    if stripped.startswith("#"):
+                        continue
+                    if re.search(r"image:\s*.*(?:" + "|".join(AI_CONTAINER_WORKLOADS) + ")", stripped, re.IGNORECASE):
+                        fallback_start = idx
+                        fallback_indent = len(line) - len(line.lstrip())
+                        for up_idx in range(idx - 1, -1, -1):
+                            m_up = re.match(r"^(\s{2,4})([a-zA-Z0-9_-]+)\s*:", lines[up_idx])
+                            if m_up:
+                                fallback_start = up_idx
+                                fallback_indent = len(m_up.group(1))
+                                break
+                        services.append((fallback_start, "", fallback_indent))
+                        break
 
-                if is_compose:
-                    # Docker Compose: check all service blocks containing AI image or AI service
-                    services_line_idx = -1
-                    for idx, line in enumerate(lines):
-                        stripped = line.strip()
-                        if not stripped.startswith("#") and re.match(r"^services\s*:", stripped):
-                            services_line_idx = idx
-                            break
-
-                    services = []
-                    svc_indent = None
-                    search_start = services_line_idx + 1 if services_line_idx != -1 else 0
-
-                    for idx in range(search_start, len(lines)):
-                        line = lines[idx]
-                        stripped = line.strip()
+            # 3. Evaluate host_network and egress isolation PER AI SERVICE
+            for s_i, (svc_start_idx, svc_name, s_indent) in enumerate(services):
+                if s_i + 1 < len(services):
+                    svc_end_idx = services[s_i + 1][0]
+                else:
+                    svc_end_idx = len(lines)
+                    for idx in range(svc_start_idx + 1, len(lines)):
+                        line_str = lines[idx]
+                        stripped = line_str.strip()
                         if not stripped or stripped.startswith("#"):
                             continue
-                        if services_line_idx != -1 and not line.startswith(" ") and not line.startswith("\t"):
+                        cur_indent = len(line_str) - len(line_str.lstrip())
+                        if cur_indent <= s_indent:
+                            svc_end_idx = idx
                             break
-                        m = re.match(r"^(\s{2,4})([a-zA-Z0-9_-]+)\s*:", line)
-                        if m:
-                            cur_indent = len(m.group(1))
-                            if svc_indent is None:
-                                svc_indent = cur_indent
-                            if cur_indent == svc_indent:
-                                svc_name = m.group(2).lower()
-                                services.append((idx, svc_name, cur_indent))
 
-                    if not services:
-                        for idx, line in enumerate(lines):
-                            stripped = line.strip()
-                            if stripped.startswith("#"):
-                                continue
-                            if re.search(r"image:\s*.*(?:" + "|".join(AI_CONTAINER_WORKLOADS) + ")", stripped, re.IGNORECASE):
-                                fallback_start = idx
-                                fallback_indent = len(line) - len(line.lstrip())
-                                for up_idx in range(idx - 1, -1, -1):
-                                    m_up = re.match(r"^(\s{2,4})([a-zA-Z0-9_-]+)\s*:", lines[up_idx])
-                                    if m_up:
-                                        fallback_start = up_idx
-                                        fallback_indent = len(m_up.group(1))
-                                        break
-                                services.append((fallback_start, "", fallback_indent))
-                                break
+                service_block_lines = lines[svc_start_idx:svc_end_idx]
+                is_ai_service = False
+                target_line = svc_start_idx + 1
+                target_line_text = lines[svc_start_idx].strip()
 
-                    for s_i, (svc_start_idx, svc_name, s_indent) in enumerate(services):
-                        if s_i + 1 < len(services):
-                            svc_end_idx = services[s_i + 1][0]
-                        else:
-                            svc_end_idx = len(lines)
-                            for idx in range(svc_start_idx + 1, len(lines)):
-                                line_str = lines[idx]
-                                stripped = line_str.strip()
-                                if not stripped or stripped.startswith("#"):
-                                    continue
-                                cur_indent = len(line_str) - len(line_str.lstrip())
-                                if cur_indent <= s_indent:
-                                    svc_end_idx = idx
-                                    break
-
-                        service_block_lines = lines[svc_start_idx:svc_end_idx]
-                        is_ai_service = False
-                        target_line = svc_start_idx + 1
-                        target_line_text = lines[svc_start_idx].strip()
-
-                        if svc_name and any(workload in svc_name for workload in AI_CONTAINER_WORKLOADS):
-                            is_ai_service = True
-                        else:
-                            for rel_idx, s_line in enumerate(service_block_lines):
-                                stripped_s = s_line.strip()
-                                if stripped_s.startswith("#"):
-                                    continue
-                                if re.search(r"image:\s*.*(?:" + "|".join(AI_CONTAINER_WORKLOADS) + ")", stripped_s, re.IGNORECASE):
-                                    is_ai_service = True
-                                    target_line = svc_start_idx + rel_idx + 1
-                                    target_line_text = stripped_s
-                                    break
-
-                        if is_ai_service:
-                            has_volume_mount = any(
-                                re.search(r"^\s*volumes\s*:", s_line) or re.search(r"\btype:\s*bind\b", s_line)
-                                for s_line in service_block_lines
-                                if not s_line.strip().startswith("#")
-                            )
-
-                            if has_volume_mount:
-                                if not _is_line_suppressed(lines[target_line - 1], "agent_egress_unrestricted"):
-                                    findings.append({
-                                        "file": file_path,
-                                        "line": target_line,
-                                        "name": "agent_egress_unrestricted",
-                                        "severity": "MEDIUM",
-                                        "message": "AI agent container mounts host volumes without network egress isolation (lacks internal: true or network_mode: none).",
-                                        "context": target_line_text[:120]
-                                    })
+                if svc_name and any(workload in svc_name for workload in AI_CONTAINER_WORKLOADS):
+                    is_ai_service = True
                 else:
-                    # Non-compose file (e.g. Dockerfile / devcontainer where entire file represents one container)
-                    has_volume_mount = any(
-                        re.search(r"^\s*volumes\s*:", line) or re.search(r"\bVOLUME\b", line, re.IGNORECASE) or re.search(r"\btype:\s*bind\b", line)
-                        for line in lines
-                        if not line.strip().startswith("#")
-                    )
+                    for rel_idx, s_line in enumerate(service_block_lines):
+                        stripped_s = s_line.strip()
+                        if stripped_s.startswith("#"):
+                            continue
+                        if re.search(r"image:\s*.*(?:" + "|".join(AI_CONTAINER_WORKLOADS) + ")", stripped_s, re.IGNORECASE):
+                            is_ai_service = True
+                            target_line = svc_start_idx + rel_idx + 1
+                            target_line_text = stripped_s
+                            break
 
-                    if has_volume_mount:
-                        target_line = 1
-                        target_line_text = lines[0].strip() if lines else ""
-                        for idx, line in enumerate(lines):
-                            stripped = line.strip()
-                            if stripped.startswith("#"):
-                                continue
-                            if re.search(r"image:\s*.*(?:" + "|".join(AI_CONTAINER_WORKLOADS) + ")", stripped, re.IGNORECASE) or re.search(r"FROM\s+.*(?:" + "|".join(AI_CONTAINER_WORKLOADS) + ")", stripped, re.IGNORECASE):
-                                target_line = idx + 1
-                                target_line_text = stripped
-                                break
+                if not is_ai_service:
+                    continue
 
-                        if target_line <= len(lines):
-                            if not _is_line_suppressed(lines[target_line - 1], "agent_egress_unrestricted"):
-                                findings.append({
-                                    "file": file_path,
-                                    "line": target_line,
-                                    "name": "agent_egress_unrestricted",
-                                    "severity": "MEDIUM",
-                                    "message": "AI agent container mounts host volumes without network egress isolation (lacks internal: true or network_mode: none).",
-                                    "context": target_line_text[:120]
-                                })
+                # Check per-service network_mode: host
+                svc_host_net = False
+                for rel_idx, s_line in enumerate(service_block_lines):
+                    stripped_s = s_line.strip()
+                    if not stripped_s or stripped_s.startswith("#"):
+                        continue
+                    if re.search(r"network_mode:\s*[\"']?host[\"']?", stripped_s, re.IGNORECASE):
+                        svc_host_net = True
+                        if not _is_line_suppressed(s_line, "agent_egress_host_network"):
+                            findings.append({
+                                "file": file_path,
+                                "line": svc_start_idx + rel_idx + 1,
+                                "name": "agent_egress_host_network",
+                                "severity": "CRITICAL",
+                                "message": "Docker Compose service specifies network_mode: host, granting autonomous agent full host network access.",
+                                "context": stripped_s[:120]
+                            })
+
+                if svc_host_net:
+                    continue
+
+                # Check per-service network isolation
+                svc_has_isolation = False
+                attached_nets: List[str] = []
+                in_svc_networks = False
+                svc_net_key_indent = 0
+
+                for s_line in service_block_lines:
+                    stripped_s = s_line.strip()
+                    if not stripped_s or stripped_s.startswith("#"):
+                        continue
+                    cur_indent = len(s_line) - len(s_line.lstrip())
+                    if in_svc_networks:
+                        if cur_indent <= svc_net_key_indent:
+                            in_svc_networks = False
+                        else:
+                            m_list = re.match(r"^-\s*[\"']?([a-zA-Z0-9_.-]+)[\"']?", stripped_s)
+                            m_map = re.match(r"^([a-zA-Z0-9_.-]+)\s*:", stripped_s)
+                            if m_list:
+                                attached_nets.append(m_list.group(1).lower())
+                            elif m_map:
+                                attached_nets.append(m_map.group(1).lower())
+                            continue
+
+                    if re.match(r"^networks\s*:\s*\[([^\]]+)\]", stripped_s):
+                        m_inline = re.match(r"^networks\s*:\s*\[([^\]]+)\]", stripped_s)
+                        if m_inline:
+                            for item in m_inline.group(1).split(","):
+                                cleaned = item.strip().strip("'\"")
+                                if cleaned:
+                                    attached_nets.append(cleaned.lower())
+                        continue
+                    if re.match(r"^networks\s*:\s*$", stripped_s):
+                        in_svc_networks = True
+                        svc_net_key_indent = cur_indent
+                        continue
+
+                    if re.search(r"network_mode:\s*[\"']?none[\"']?", stripped_s, re.IGNORECASE):
+                        svc_has_isolation = True
+                    elif re.search(r"internal:\s*true", stripped_s, re.IGNORECASE):
+                        svc_has_isolation = True
+                    elif re.search(r"\b(?:egress_firewall|egress-network|squid|egress-proxy)\b", stripped_s, re.IGNORECASE):
+                        svc_has_isolation = True
+
+                if attached_nets and all(n in internal_networks for n in attached_nets):
+                    svc_has_isolation = True
+
+                if svc_has_isolation:
+                    continue
+
+                has_volume_mount = any(
+                    re.search(r"^\s*volumes\s*:", s_line) or re.search(r"\btype:\s*bind\b", s_line)
+                    for s_line in service_block_lines
+                    if not s_line.strip().startswith("#")
+                )
+
+                if has_volume_mount:
+                    if not _is_line_suppressed(lines[target_line - 1], "agent_egress_unrestricted"):
+                        findings.append({
+                            "file": file_path,
+                            "line": target_line,
+                            "name": "agent_egress_unrestricted",
+                            "severity": "MEDIUM",
+                            "message": "AI agent container mounts host volumes without network egress isolation (lacks internal: true or network_mode: none).",
+                            "context": target_line_text[:120]
+                        })
+        else:
+            # Non-compose file (e.g. Dockerfile where entire file represents one container)
+            has_isolation = any(
+                re.search(r"\b(?:egress_firewall|egress-network|squid|egress-proxy)\b", line.strip(), re.IGNORECASE)
+                for line in lines
+                if line.strip() and not line.strip().startswith("#")
+            )
+            if not has_isolation:
+                has_volume_mount = any(
+                    re.search(r"^\s*volumes\s*:", line)
+                    or re.search(r"^\s*VOLUME\b", line, re.IGNORECASE)
+                    or re.search(r"\btype:\s*bind\b", line)
+                    for line in lines
+                    if not line.strip().startswith("#")
+                )
+
+                if has_volume_mount:
+                    target_line = 1
+                    target_line_text = lines[0].strip() if lines else ""
+                    for idx, line in enumerate(lines):
+                        stripped = line.strip()
+                        if stripped.startswith("#"):
+                            continue
+                        if (
+                            re.search(r"image:\s*.*(?:" + "|".join(AI_CONTAINER_WORKLOADS) + ")", stripped, re.IGNORECASE)
+                            or re.search(r"FROM\s+.*(?:" + "|".join(AI_CONTAINER_WORKLOADS) + ")", stripped, re.IGNORECASE)
+                        ):
+                            target_line = idx + 1
+                            target_line_text = stripped
+                            break
+
+                    if target_line <= len(lines):
+                        if not _is_line_suppressed(lines[target_line - 1], "agent_egress_unrestricted"):
+                            findings.append({
+                                "file": file_path,
+                                "line": target_line,
+                                "name": "agent_egress_unrestricted",
+                                "severity": "MEDIUM",
+                                "message": "AI agent container mounts host volumes without network egress isolation (lacks internal: true or network_mode: none).",
+                                "context": target_line_text[:120]
+                            })
 
         return findings

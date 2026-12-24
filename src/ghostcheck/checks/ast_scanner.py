@@ -27,7 +27,7 @@ class AstSecretChecker(BaseScannerPlugin):
                 continue
             try:
                 with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
+                    content = f.read(10 * 1024 * 1024)
 
                 findings.extend(self.scan_file(file_path, content))
 
@@ -88,26 +88,39 @@ class AstSecretChecker(BaseScannerPlugin):
             # 3. f-strings
             elif isinstance(node, ast.JoinedStr):
                 full_val = ""
+                members = []
                 for v in node.values:
                     if isinstance(v, ast.Constant) and isinstance(v.value, (str, bytes)):
                         full_val += v.value.decode('utf-8', errors='ignore') if isinstance(v.value, bytes) else v.value
+                        members.append(v)
                     elif isinstance(v, ast.FormattedValue):
-                        val, _ = self._resolve_concat_with_members(v.value)
-                        if val:
+                        val, sub_members = self._resolve_concat_with_members(v.value)
+                        if val is not None:
                             full_val += val
+                            members.extend(sub_members)
+                for m in members:
+                    processed_nodes.add(m)
                 if full_val:
                     self._check_string(full_val, line_no, file_path, findings, is_concat=True)
 
-            # 4. .join() calls
+            # 4. .join() calls (preserve actual separator and empty string segments)
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'join':
                 if isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str):
                     if node.args and isinstance(node.args[0], (ast.List, ast.Tuple)):
-                        joined = ""
+                        sep = node.func.value.value
+                        parts = []
+                        members = [node.func.value]
                         for elt in node.args[0].elts:
-                            val, _ = self._resolve_concat_with_members(elt)
-                            if val: joined += val
-                        if joined:
-                            self._check_string(joined, line_no, file_path, findings, is_concat=True)
+                            val, sub_members = self._resolve_concat_with_members(elt)
+                            if sub_members:
+                                parts.append(val)
+                                members.extend(sub_members)
+                        for m in members:
+                            processed_nodes.add(m)
+                        if parts:
+                            joined = sep.join(parts)
+                            if joined:
+                                self._check_string(joined, line_no, file_path, findings, is_concat=True)
 
         return findings
 
@@ -130,12 +143,17 @@ class AstSecretChecker(BaseScannerPlugin):
         return "", []
 
     def _check_string(self, value, line_no, file_path, findings, is_concat=False):
+        from .secrets import _get_secret_value_part, _is_placeholder_value, _is_likely_generic_false_positive
         for p in self.patterns:
             try:
                 match = re.search(p['pattern'], value)
                 if match:
-                    # Mask the value for reporting
                     val = match.group(0)
+                    secret_val = _get_secret_value_part(val)
+                    if _is_placeholder_value(secret_val):
+                        continue
+                    if p['name'] == "Generic Secret Key" and _is_likely_generic_false_positive(secret_val):
+                        continue
                     masked = val[:4] + "*" * (len(val) - 8) + val[-4:] if len(val) > 8 else "****"
                     
                     findings.append({
@@ -144,7 +162,7 @@ class AstSecretChecker(BaseScannerPlugin):
                         "pattern_name": f"{p['name']}{' (AST Concat)' if is_concat else ''}",
                         "severity": p['severity'],
                         "value_preview": masked,
-                        "_raw_value": val,
+                        "_raw_value": secret_val or val,
                         "suggestion": p.get('remediation', "Rotate or revoke this secret.")
                     })
             except Exception as e:

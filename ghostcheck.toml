@@ -3,7 +3,7 @@
 
 severity_threshold = "INFO"
 exclude_patterns = [".git", "__pycache__", "venv", "node_modules", ".ghostcheck", "ghostcheck-report*", "*.canary", "*.lock", "package-lock.json", ".next", ".firebase", ".antigravity*", "dist", "build"]
-enabled_checks = ["hallucination", "secrets", "rules", "docker"]
+# enabled_checks = ["hallucination", "secrets", "rules", "docker"]
 offline = false
 preset = "generic"
 # proxy = "http://127.0.0.1:8080"

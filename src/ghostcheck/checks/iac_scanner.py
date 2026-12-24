@@ -39,11 +39,12 @@ class IaCScanner(BaseScannerPlugin):
     }
 
     def __init__(self):
-        # Terraform patterns
+        # Terraform patterns (actual .tfstate files are caught via terraform_state_file_found;
+        # S3 bucket blocks use brace-balanced parsing below)
         self.tf_patterns = [
             {
                 "name": "hardcoded_aws_creds",
-                "pattern": r'(access_key|secret_key)\s*=\s*["\'][^"\']+["\']',
+                "pattern": r'(access_key|secret_key)\s*=\s*(["\'])([^"\'\r\n]+)\2',
                 "severity": "CRITICAL",
                 "suggestion": "Use environment variables or AWS profiles instead of hardcoding credentials in provider blocks."
             },
@@ -53,18 +54,6 @@ class IaCScanner(BaseScannerPlugin):
                 "severity": "HIGH",
                 "suggestion": "Restrict CIDR blocks to specific trusted IPs instead of allowing all (0.0.0.0/0)."
             },
-            {
-                "name": "unencrypted_s3_bucket",
-                "pattern": r'resource\s+"aws_s3_bucket"\s+"[^"]+"\s*\{([^}]*)\}',
-                "severity": "LOW",
-                "suggestion": "Ensure server_side_encryption_configuration is enabled for S3 buckets."
-            },
-            {
-                "name": "terraform_state_not_ignored",
-                "pattern": r'\.tfstate',
-                "severity": "CRITICAL",
-                "suggestion": "Ensure .tfstate files are added to .gitignore to prevent leaking state data."
-            }
         ]
         
         # Kubernetes single-line patterns (hardcoded_secret_in_yaml uses document-scoped block scanning)
@@ -104,14 +93,19 @@ class IaCScanner(BaseScannerPlugin):
                     logger.debug("Failed to scan %s: %s", file_path, e)
         return findings
 
+    @staticmethod
+    def _mask_secret(val: str) -> str:
+        s = str(val).strip().strip("'\"")
+        return s[:4] + "*" * (len(s) - 8) + s[-4:] if len(s) > 8 else "****"
+
     def _scan_k8s_secrets(self, file_path: str, content: str) -> List[Dict]:
-        """Split multi-document YAML on '---' boundaries and scan Secret stringData linearly."""
+        """Split multi-document YAML on '---' boundaries and scan Secret stringData/data linearly."""
         findings: List[Dict] = []
         docs: List[List[tuple]] = []
         current_doc: List[tuple] = []
 
         for line_num, raw_line in enumerate(content.splitlines(), start=1):
-            if re.match(r'^\s*---\s*$', raw_line):
+            if re.match(r'^\s*---(?:\s*#.*)?\s*$', raw_line):
                 if current_doc:
                     docs.append(current_doc)
                     current_doc = []
@@ -121,7 +115,7 @@ class IaCScanner(BaseScannerPlugin):
             docs.append(current_doc)
 
         secret_kind_re = re.compile(r'^\s*kind\s*:\s*["\']?Secret\b["\']?\s*$', re.IGNORECASE)
-        string_data_re = re.compile(r'^\s*stringData\s*:(.*)$', re.IGNORECASE)
+        secret_data_re = re.compile(r'^\s*(?:stringData|data)\s*:(.*)$', re.IGNORECASE)
         kv_re = re.compile(r'^([A-Za-z0-9_.-]+|"[^"]+"|\'[^\']+\')\s*:\s*(.*)$')
         empty_vals = {'""', "''", 'null', '~', '{}', '[]'}
         block_scalar_markers = {'|', '>', '|-', '>-', '|+', '>+'}
@@ -159,22 +153,25 @@ class IaCScanner(BaseScannerPlugin):
                     else:
                         m_kv = kv_re.match(stripped)
                         if m_kv:
+                            k_name = m_kv.group(1).strip()
                             val = m_kv.group(2).strip()
                             if val and val.lower() not in empty_vals:
+                                raw_unquoted = val.strip("'\"")
+                                masked = self._mask_secret(raw_unquoted) if val not in block_scalar_markers else val
                                 findings.append({
                                     "file": file_path,
                                     "line": line_num,
                                     "name": self._K8S_SECRET_META["name"],
                                     "severity": self._K8S_SECRET_META["severity"],
                                     "suggestion": self._K8S_SECRET_META["suggestion"],
-                                    "context": raw_line.strip()[:60],
+                                    "context": f"{k_name}: {masked}"[:60],
                                 })
                                 if val in block_scalar_markers:
                                     in_scalar = True
                                     scalar_indent = indent
                         continue
 
-                m_sd = string_data_re.match(clean)
+                m_sd = secret_data_re.match(clean)
                 if m_sd:
                     rest = m_sd.group(1).strip()
                     if not rest:
@@ -182,16 +179,50 @@ class IaCScanner(BaseScannerPlugin):
                         string_data_indent = indent
                     elif rest.startswith("{") and rest.endswith("}"):
                         inner = rest[1:-1].strip()
-                        if inner and re.search(r':\s*["\'][^"\']+["\']', inner):
+                        m_flow = re.search(r'([A-Za-z0-9_.-]+)\s*:\s*["\']?([^,}\s"\']+)["\']?', inner)
+                        if inner and m_flow and m_flow.group(2).lower() not in empty_vals:
+                            raw_flow = m_flow.group(2)
                             findings.append({
                                 "file": file_path,
                                 "line": line_num,
                                 "name": self._K8S_SECRET_META["name"],
                                 "severity": self._K8S_SECRET_META["severity"],
                                 "suggestion": self._K8S_SECRET_META["suggestion"],
-                                "context": raw_line.strip()[:60],
+                                "context": f"{m_flow.group(1)}: {self._mask_secret(raw_flow)}"[:60],
                             })
 
+        return findings
+
+    def _scan_tf_s3_buckets(self, file_path: str, content: str) -> List[Dict]:
+        """Brace-balanced O(N) scanner for aws_s3_bucket blocks (handles nested tags/lifecycle blocks)."""
+        findings: List[Dict] = []
+        s3_header_re = re.compile(r'resource\s+"aws_s3_bucket"\s+"([^"]+)"\s*\{', re.IGNORECASE)
+        for m in s3_header_re.finditer(content):
+            # Ignore commented lines
+            line_start = content.rfind('\n', 0, m.start()) + 1
+            if content[line_start:m.start()].lstrip().startswith(('#', '//')):
+                continue
+            depth = 1
+            idx = m.end()
+            n = len(content)
+            while idx < n and depth > 0:
+                ch = content[idx]
+                if ch == '{':
+                    depth += 1
+                elif ch == '}':
+                    depth -= 1
+                idx += 1
+            block_content = content[m.end():idx - 1] if depth == 0 else content[m.end():]
+            if "server_side_encryption_configuration" not in block_content:
+                line_idx = content.count('\n', 0, m.start())
+                findings.append({
+                    "file": file_path,
+                    "line": line_idx + 1,
+                    "name": "unencrypted_s3_bucket",
+                    "severity": "LOW",
+                    "suggestion": "Ensure server_side_encryption_configuration is enabled for S3 buckets.",
+                    "context": content[m.start():m.end()][:60].replace('\n', ' ').strip(),
+                })
         return findings
 
     def scan_file(self, file_path, content):
@@ -204,15 +235,31 @@ class IaCScanner(BaseScannerPlugin):
         if is_tf:
             for p in self.tf_patterns:
                 for match in re.finditer(p['pattern'], content, re.IGNORECASE | re.DOTALL):
-                    if p['name'] == "unencrypted_s3_bucket":
-                        block_content = match.group(1)
-                        if "server_side_encryption_configuration" in block_content:
-                            continue
-
                     start_offset = match.start()
-                    line_idx = content.count('\n', 0, start_offset)
-                    context_preview = content[max(0, start_offset):min(len(content), match.end())][:60].replace('\n', ' ')
+                    line_start = content.rfind('\n', 0, start_offset) + 1
+                    line_prefix = content[line_start:start_offset].lstrip()
+                    if line_prefix.startswith(('#', '//')):
+                        continue
 
+                    line_idx = content.count('\n', 0, start_offset)
+                    if p['name'] == "hardcoded_aws_creds":
+                        key_name = match.group(1)
+                        raw_val = match.group(3).strip()
+                        if raw_val.startswith("${") or raw_val.startswith("var."):
+                            continue
+                        masked = self._mask_secret(raw_val)
+                        findings.append({
+                            "file": file_path,
+                            "line": line_idx + 1,
+                            "name": p['name'],
+                            "severity": p['severity'],
+                            "suggestion": p['suggestion'],
+                            "context": f'{key_name} = "{masked}"',
+                            "_raw_value": raw_val,
+                        })
+                        continue
+
+                    context_preview = content[max(0, start_offset):min(len(content), match.end())][:60].replace('\n', ' ')
                     findings.append({
                         "file": file_path,
                         "line": line_idx + 1,
@@ -221,6 +268,7 @@ class IaCScanner(BaseScannerPlugin):
                         "suggestion": p['suggestion'],
                         "context": context_preview.strip()
                     })
+            findings.extend(self._scan_tf_s3_buckets(file_path, content))
         elif is_yaml:
             for p in self.k8s_patterns:
                 for match in re.finditer(p['pattern'], content, re.IGNORECASE):

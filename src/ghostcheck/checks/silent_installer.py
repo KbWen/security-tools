@@ -86,7 +86,8 @@ def _match_installer_action(text: str, include_gem: bool = False) -> Tuple[Optio
 
 
 def _is_unpinned_install(matched_installer: str, after_action: str) -> bool:
-    packages = [p for p in after_action.split() if not p.startswith('-')]
+    packages = [p.strip('"\'`,;)]}') for p in after_action.split() if not p.startswith('-')]
+    packages = [p for p in packages if p]
     if matched_installer == 'pip':
         for p in packages:
             if p in ('install', 'add', 'requirements.txt', '.', 'pip', 'setuptools', 'wheel') or p.endswith('.txt'):
@@ -96,12 +97,21 @@ def _is_unpinned_install(matched_installer: str, after_action: str) -> bool:
             if not any(sym in p for sym in ('==', '>=', '<=', '>', '<', '~=')):
                 return True
     elif matched_installer == 'npm':
+        floating = {'latest', 'next', 'canary', 'beta', 'alpha', 'dev', 'nightly'}
         for p in packages:
             if p in ('install', 'add', '.'):
+                continue
+            if p.startswith('@') and '/' in p:
+                parts = p.split('@')
+                if len(parts) < 3 or not parts[-1] or parts[-1].lower() in floating:
+                    return True
                 continue
             if p.startswith('.') or p.startswith('/') or p.startswith('\\') or '/' in p or '\\' in p:
                 continue
             if '@' not in p:
+                return True
+            ver = p.rsplit('@', 1)[1].lower()
+            if not ver or ver in floating:
                 return True
     elif matched_installer == 'cargo':
         after_lower = after_action.lower()
@@ -215,6 +225,19 @@ class SilentInstaller(BaseScannerPlugin):
                 continue
 
             cmd_slice = line[m.start():]
+            # If the install command is embedded inside a quoted string (e.g. subprocess.run("pip install req==1.0", shell=True)),
+            # bound cmd_slice and after_action to the enclosing string literal so Python kwargs aren't treated as package names.
+            before_match = line[:m.start()]
+            enclosing_quote = None
+            for q in ('"', "'"):
+                if before_match.count(q) % 2 == 1:
+                    enclosing_quote = q
+                    break
+            if enclosing_quote:
+                end_q = cmd_slice.find(enclosing_quote)
+                if end_q != -1:
+                    cmd_slice = cmd_slice[:end_q]
+
             cmd_lower = cmd_slice.lower()
 
             # 1. Check for silent / auto-yes (token/boundary-aware; no long-flag false positives)
@@ -231,7 +254,8 @@ class SilentInstaller(BaseScannerPlugin):
                         break
 
             # 2. Check for version pinning using exact matched action span
-            after_action = line[m.end():].strip()
+            action_rel_end = m.end() - m.start()
+            after_action = cmd_slice[action_rel_end:].strip()
             is_unpinned = _is_unpinned_install(matched_installer, after_action)
 
             if is_silent or is_unpinned:

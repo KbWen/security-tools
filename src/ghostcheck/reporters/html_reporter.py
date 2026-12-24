@@ -74,11 +74,11 @@ class HTMLReporter(BaseReporterPlugin):
         """
         
         for f in findings:
-            sev = f.get('severity', 'INFO')
-            sev_str = str(sev)
+            sev = f.get('severity') or 'INFO'
+            sev_str = str(sev).upper()
             color = severity_colors.get(sev_str, "#8c8c8c")
             escaped_sev = html.escape(sev_str)
-            title = f.get('name') or f.get('pattern_name') or f.get('rule_name') or "Security Issue"
+            title = f.get('name') or f.get('pattern_name') or f.get('rule_name') or f.get('package') or "Security Issue"
             loc = f"{f.get('file')}:{f.get('line')}" if f.get('line') else f.get('file', 'N/A')
             owasp = f.get('owasp_llm', '')
             
@@ -122,10 +122,12 @@ class HTMLReporter(BaseReporterPlugin):
 </html>
         """
         
+        out_path = kwargs.get('output_path') or self.output_path
         if stream:
             stream.write(html_content)
+            return os.path.abspath(out_path) if kwargs.get('output_path') else None
         else:
-            with open(self.output_path, "w", encoding="utf-8") as f:
+            with open(out_path, "w", encoding="utf-8") as f:
                 f.write(html_content)
-            print(f"HTML Report generated at {self.output_path}")
-        return os.path.abspath(self.output_path)
+            print(f"HTML Report generated at {out_path}")
+        return os.path.abspath(out_path)

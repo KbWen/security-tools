@@ -11,7 +11,8 @@ class GhostCheckInitializer:
 
 severity_threshold = "{severity}"
 exclude_patterns = {excludes}
-enabled_checks = {checks}
+# Uncomment enabled_checks to restrict scanning to specific modules (defaults to all checks):
+{checks}
 disabled_rules = []
 offline = false
 preset = "{preset}"
@@ -24,7 +25,7 @@ preset = "{preset}"
 # custom_example_keywords = ["например", "образец"]
 
 [tool.ghostcheck]
-project_name = "{project_name}"
+project_name = {project_name}
 project_type = "{project_type}"
 """
 
@@ -64,29 +65,29 @@ project_type = "{project_type}"
             "ghostcheck-report*", "*.canary", "*.lock", "package-lock.json",
             ".next", ".firebase", ".antigravity*", "dist", "build"
         ]
-        if project_type == "python":
+        if project_type in ("django", "fastapi"):
             excludes += ["*.pyc", ".pytest_cache"]
         elif project_type == "terraform":
             excludes += [".terraform", "*.tfstate"]
 
         checks = ["hallucination", "secrets", "rules", "docker"]
-        if project_type == "nodejs":
-            checks.append("ast_js")
-        elif project_type == "python":
-            checks.append("ast_python") # Note: internally these map to existing checkers
 
         # Default settings based on preset
         preset_info = self.preset_manager.get_preset(project_type)
         if preset_info:
             checks = preset_info.get("scan_modules", checks)
-            # Add important files to excludes notice? no, exclude_patterns remain general
         
+        enabled_checks_line = (
+            f"enabled_checks = {json.dumps(checks)}"
+            if preset_info
+            else f"# enabled_checks = {json.dumps(checks)}"
+        )
         content = self.DEFAULT_CONFIG_TEMPLATE.format(
             severity="INFO",
             excludes=json.dumps(excludes),
-            checks=json.dumps(checks),
+            checks=enabled_checks_line,
             preset=project_type,
-            project_name=project_name,
+            project_name=json.dumps(project_name),
             project_type=project_type
         )
 
@@ -198,11 +199,42 @@ ghostcheck-scan:
             f.write(content)
         return True, f"GitLab CI generated at {ci_path}"
 
-    def install_pre_commit_hook(self):
-        hooks_dir = os.path.join(self.project_root, ".git", "hooks")
+    def install_pre_commit_hook(self, force: bool = False):
+        git_entry = os.path.join(self.project_root, ".git")
+        if not os.path.exists(git_entry):
+            return False, f"Not a Git repository: {self.project_root} (missing .git). Run 'git init' first."
+        if os.path.isfile(git_entry):
+            # Support git worktrees/submodules where .git is a file pointing to gitdir
+            try:
+                with open(git_entry, "r", encoding="utf-8", errors="ignore") as f:
+                    first_line = f.readline().strip()
+                if first_line.lower().startswith("gitdir:"):
+                    raw_gitdir = first_line.split(":", 1)[1].strip()
+                    resolved_gitdir = raw_gitdir if os.path.isabs(raw_gitdir) else os.path.normpath(os.path.join(self.project_root, raw_gitdir))
+                    if not os.path.isdir(resolved_gitdir) or not os.path.isfile(os.path.join(resolved_gitdir, "HEAD")):
+                        return False, f"Invalid gitdir target in .git file: {resolved_gitdir}"
+                    hooks_dir = os.path.join(resolved_gitdir, "hooks")
+                else:
+                    return False, f"Unsupported .git file format at {git_entry}"
+            except OSError as e:
+                logger.debug(f"Failed reading .git worktree file: {e}")
+                return False, f"Failed to read .git file: {e}"
+        else:
+            hooks_dir = os.path.join(git_entry, "hooks")
+
         try:
             os.makedirs(hooks_dir, exist_ok=True)
             hook_path = os.path.join(hooks_dir, "pre-commit")
+            if os.path.exists(hook_path) and not force:
+                try:
+                    with open(hook_path, "r", encoding="utf-8", errors="ignore") as f:
+                        existing_hook = f.read()
+                except OSError as e:
+                    logger.debug("Failed reading existing pre-commit hook %s: %s", hook_path, e)
+                    existing_hook = ""
+                if "GhostCheck Pre-Commit Security Hook" in existing_hook:
+                    return True, f"Git pre-commit hook already installed at {hook_path}"
+                return False, f"Pre-commit hook already exists at {hook_path}. Use --force to overwrite."
             content = "#!/bin/sh\n# GhostCheck Pre-Commit Security Hook\nghostcheck scan --staged\n"
             with open(hook_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(content)
