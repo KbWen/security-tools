@@ -2,55 +2,31 @@ import os
 import json
 import hashlib
 import threading
+import time
 import logging
 
 logger = logging.getLogger(__name__)
 from .plugin_manager import PluginManager
-from .checks.hallucination import HallucinationChecker
-from .checks.secrets import SecretScanner
-from .checks.ast_scanner import AstSecretChecker
-from .checks.ast_js_scanner import JsAstSecretChecker
 from .checks.severity_engine import SeverityEngine
-from .checks.env_scanner import EnvScanner
-from .checks.agent_rules import AgentRulesLinter
-from .checks.docker import DockerRiskChecker
-from .checks.iac_scanner import IaCScanner
-from .checks.ci_auditor import CIAuditor
-from .checks.firebase_rules_auditor import FirebaseRulesAuditor
-from .checks.mcp_auditor import MCPAuditor
-from .checks.ai_supply_chain import AISupplyChainScanner
-from .checks.agency_auditor import AgencyAuditor
-from .checks.entropy_scanner import EntropyScanner
-from .checks.vuln_scanner import VulnScanner
-from .checks.mobile_config_auditor import MobileConfigAuditor
-from .checks.api_linter import APILinter
 from .checks.secret_validator import SecretValidator
-from .checks.ast_go_scanner import GoASTScanner
-from .checks.ast_java_scanner import JavaASTScanner
-from .checks.ast_dart_scanner import DartASTScanner
-from .checks.logic_auditor import LogicAuditor
 from .checks.context_auditor import ContextAuditor
-from .checks.privilege_auditor import PrivilegeAuditor
-from .checks.shadow_ai import ShadowAIDetector
-from .checks.tamper_auditor import TamperAuditor
-from .checks.prompt_template_scanner import PromptTemplateScanner
-from .checks.ai_marker import AIMarker
-from .checks.data_exfiltration_detector import DataExfiltrationDetector
-from .checks.context_inflation_detector import ContextInflationDetector
-from .checks.rag_memory_auditor import RagMemoryAuditor
-from .checks.multimodal_polyglot_scanner import MultimodalPolyglotScanner
-from .checks.env_egress_guard import EnvEgressGuard
 from .scoring import ScoringEngine
 from .plugins.loader import PluginLoader
 from .ignorefile import IgnoreMatcher
 from .presets.manager import PresetManager
+from .utils import file_content_context
 from . import __version__
 
 class Scanner:
     MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+    MAX_CACHE_ENTRIES = 2000
 
-    def __init__(self, root_path, ignore_enabled=True, offline=False, config=None, baseline_path=None, version=None, enabled_checks=None, load_baseline=True):
+    def __init__(self, root_path, ignore_enabled=True, offline=False, config=None, baseline_path=None, version=None, enabled_checks=None, load_baseline=True, use_cache=True, plugin_manager=None):
         self.version = version or __version__
+        self.use_cache = bool(use_cache)
+        self.files_scanned = 0
+        self.files_ignored = 0
+        self.scan_duration_s = 0.0
         # Normalize and store absolute path for boundary checks
         # AC-H3: 使用 realpath 以確保符號連結下的一致性
         self.root_path = os.path.realpath(root_path)
@@ -60,7 +36,7 @@ class Scanner:
         self.project_root = start_dir
         curr = start_dir
         while True:
-            if any(os.path.exists(os.path.join(curr, marker)) for marker in ['.git', 'pyproject.toml', 'ghostcheck.toml']):
+            if any(os.path.exists(os.path.join(curr, marker)) for marker in ['.git', 'pyproject.toml', 'ghostcheck.toml', '.ghostcheckignore']):
                 self.project_root = curr
                 break
             parent = os.path.dirname(curr)
@@ -118,8 +94,11 @@ class Scanner:
         # Load data files
         base_dir = os.path.dirname(__file__)
         self.cache_dir = os.path.expanduser("~/.ghostcheck/cache")
-        self.results_cache_file = os.path.join(self.cache_dir, "results_cache.json")
-        self.results_cache = self._load_results_cache()
+        proj_key = hashlib.sha256(
+            os.path.normcase(os.path.realpath(self.project_root)).encode("utf-8")
+        ).hexdigest()[:16]
+        self.results_cache_file = os.path.join(self.cache_dir, "projects", f"{proj_key}.json")
+        self.results_cache = self._load_results_cache() if self.use_cache else {}
         self._cache_lock = threading.Lock()
         self.cache_hits = 0
         self.secret_patterns_path = os.path.join(base_dir, 'data', 'secret_patterns.json')
@@ -157,8 +136,13 @@ class Scanner:
             patterns=cfg_excludes
         )
 
-        self.plugin_manager = PluginManager()
-        self.plugin_manager.load_builtins()
+        if plugin_manager is not None:
+            self.plugin_manager = plugin_manager
+            if not self.plugin_manager.get_all_scanners():
+                self.plugin_manager.load_scanners()
+        else:
+            self.plugin_manager = PluginManager()
+            self.plugin_manager.load_scanners()
 
         self.scanners = []
         import inspect
@@ -264,7 +248,13 @@ class Scanner:
         else:
             for root, dirs, files in os.walk(self.root_path):
                 if self.ignore_enabled:
-                    dirs[:] = [d for d in dirs if not self.ignore_matcher.is_ignored(os.path.join(root, d))]
+                    kept = []
+                    for d in dirs:
+                        if self.ignore_matcher.is_ignored(os.path.join(root, d)):
+                            self.files_ignored += 1
+                        else:
+                            kept.append(d)
+                    dirs[:] = kept
                 yield root, files
 
     def _run_plugins_safely(self, plugins, file_path):
@@ -279,20 +269,37 @@ class Scanner:
             file_size = 0
         oversized_hard_cap = self.MAX_FILE_SIZE * 5  # 50 MB hard OOM guard for raw-disk plugins
         # Skip binary files for text-only plugins while preserving large-file truncation scanning
-        is_readable_text = self._read_file_safe(file_path) is not None
+        content = self._read_file_safe(file_path)
+        is_readable_text = content is not None
+        if is_readable_text:
+            lines = content.split('\n')
+            truncated = False
+            for i in range(len(lines)):
+                if len(lines[i]) > 10000:
+                    lines[i] = lines[i][:10000]
+                    truncated = True
+            if truncated:
+                content = '\n'.join(lines)
         out = []
-        for plugin in plugins:
-            if not is_readable_text and not getattr(plugin, 'supports_binary', False):
-                continue
-            if file_size > oversized_hard_cap and not getattr(plugin, 'supports_binary', False):
-                logger.debug("Skipping plugin %s on oversized file %s (%d bytes)", getattr(plugin, 'name', 'unknown'), file_path, file_size)
-                continue
-            try:
-                res = plugin.scan([file_path], self.config)
-                if res:
-                    out.extend(res)
-            except Exception as e:
-                logger.debug("Plugin %s failed on %s: %s", getattr(plugin, 'name', 'unknown'), file_path, e)
+        ctx_mgr = file_content_context(file_path, content) if is_readable_text else None
+        if ctx_mgr is not None:
+            ctx_mgr.__enter__()
+        try:
+            for plugin in plugins:
+                if not is_readable_text and not getattr(plugin, 'supports_binary', False):
+                    continue
+                if file_size > oversized_hard_cap and not getattr(plugin, 'supports_binary', False):
+                    logger.debug("Skipping plugin %s on oversized file %s (%d bytes)", getattr(plugin, 'name', 'unknown'), file_path, file_size)
+                    continue
+                try:
+                    res = plugin.scan([file_path], self.config)
+                    if res:
+                        out.extend(res)
+                except Exception as e:
+                    logger.debug("Plugin %s failed on %s: %s", getattr(plugin, 'name', 'unknown'), file_path, e)
+        finally:
+            if ctx_mgr is not None:
+                ctx_mgr.__exit__(None, None, None)
         return out
 
     def scan_dependencies(self, limit_files=None):
@@ -561,13 +568,19 @@ class Scanner:
         return {}
 
     def _save_results_cache(self):
+        if not getattr(self, 'use_cache', True):
+            return
         try:
-            os.makedirs(self.cache_dir, exist_ok=True)
+            os.makedirs(os.path.dirname(self.results_cache_file) or self.cache_dir, exist_ok=True)
             # AC-S3: Use stable JSON format for integrity check (no whitespace)
+            with self._cache_lock:
+                items = [(k, v) for k, v in self.results_cache.items() if k != 'integrity']
+                # Enforce bounded LRU cache size (keep most-recently-used entries at tail)
+                if len(items) > self.MAX_CACHE_ENTRIES:
+                    items = items[-self.MAX_CACHE_ENTRIES:]
+                    self.results_cache = dict(items)
             cache_to_save = {}
-            for k, v in self.results_cache.copy().items():
-                if k == 'integrity':
-                    continue
+            for k, v in items:
                 if isinstance(v, list):
                     cache_to_save[k] = [
                         {fk: fv for fk, fv in f.items() if not str(fk).startswith('_')} if isinstance(f, dict) else f
@@ -789,20 +802,22 @@ class Scanner:
             file_size = 0
         oversized_hard_cap = self.MAX_FILE_SIZE * 5  # 50 MB hard OOM guard for raw-disk plugins
 
-        # Run dynamic plugins
-        for plugin in self.scanners:
-            if not self._is_plugin_allowed(plugin):
-                continue
-            if file_size > oversized_hard_cap:
-                logger.debug("Skipping plugin %s on oversized file %s (%d bytes)", getattr(plugin, 'name', 'unknown'), file_path, file_size)
-                continue
-            
-            try:
-                plugin_findings = plugin.scan([file_path], self.config)
-                if plugin_findings:
-                    findings.extend(plugin_findings)
-            except Exception as e:
-                logger.debug(f"Error running plugin {getattr(plugin, 'name', 'unknown')} on {file_path}: {e}")
+        # Run dynamic plugins with thread-local pre-read content (eliminates redundant disk I/O
+        # and enforces AC-S8 10,000-char line truncation consistently across all text plugins)
+        with file_content_context(file_path, content):
+            for plugin in self.scanners:
+                if not self._is_plugin_allowed(plugin):
+                    continue
+                if file_size > oversized_hard_cap:
+                    logger.debug("Skipping plugin %s on oversized file %s (%d bytes)", getattr(plugin, 'name', 'unknown'), file_path, file_size)
+                    continue
+
+                try:
+                    plugin_findings = plugin.scan([file_path], self.config)
+                    if plugin_findings:
+                        findings.extend(plugin_findings)
+                except Exception as e:
+                    logger.debug(f"Error running plugin {getattr(plugin, 'name', 'unknown')} on {file_path}: {e}")
 
         # Run user/workspace custom plugins loaded via PluginLoader
         if getattr(self, 'plugin_loader', None) and getattr(self.plugin_loader, 'plugins', None):
@@ -846,6 +861,7 @@ class Scanner:
         file_content_cache = {}
         seen_findings = set()
         line_raw_secrets = {}
+        line_specific_secrets = {}
         for rf in raw_findings:
             rf_file = rf.get('file')
             if not isinstance(rf_file, str) or not rf_file:
@@ -859,6 +875,19 @@ class Scanner:
             rf_val = rf.get('_raw_value')
             if rf_line > 0 and rf_val is not None and str(rf_val) != "":
                 line_raw_secrets.setdefault((rf_file, rf_line), set()).add(str(rf_val))
+            # Track provider-specific secrets (non-generic, non-entropy) to suppress duplicate high_entropy_secret
+            rf_id = str(self._get_fnd_id(rf))
+            rf_id_lower = rf_id.lower()
+            if (
+                rf_line > 0
+                and rf.get('pattern_name')
+                and rf_id_lower not in ('high_entropy_secret', 'generic secret key', 'env_secret_found')
+            ):
+                spec_vals = line_specific_secrets.setdefault((rf_file, rf_line), set())
+                if rf_val:
+                    spec_vals.add(str(rf_val))
+                if rf.get('value_preview'):
+                    spec_vals.add(str(rf['value_preview']))
 
         for fnd in raw_findings:
             # Use original raw string value of file to preserve distinction in edge-case tests
@@ -885,6 +914,17 @@ class Scanner:
 
             # Usability: Deduplicate duplicate warnings from different checkers on the same line
             fnd_id = str(self._get_fnd_id(fnd))
+            if fnd_id.lower() == 'high_entropy_secret' and file_path and line > 0:
+                spec_vals = line_specific_secrets.get((file_path, line))
+                if spec_vals:
+                    ent_raw = str(fnd.get('_raw_value') or '')
+                    ent_ctx = str(fnd.get('context') or '')
+                    if any(
+                        (ent_raw and (ent_raw in sv or sv in ent_raw))
+                        or (ent_ctx and ent_ctx == sv)
+                        for sv in spec_vals
+                    ):
+                        continue
             raw_val = str(fnd.get('_raw_value') or fnd.get('value_preview', ''))
             # Preserve distinct repo-level findings (e.g. multiple ai_unreviewed_commit entries with file="" & line=0)
             if not file_path and line == 0:
@@ -1064,16 +1104,22 @@ class Scanner:
 
     def scan(self, limit_files=None):
         import concurrent.futures
-        
+        scan_start = time.perf_counter()
+        self.files_scanned = 0
+        self.files_ignored = 0
+        self.cache_hits = 0
+
         all_files = []
         cached_results = []
         files_to_scan = []
+        use_cache = bool(getattr(self, 'use_cache', True))
         bypass_cache_for_validation = bool(getattr(self, 'secret_validator', None) and self.secret_validator.enabled)
 
         for root, files in self._iter_files(limit_files):
             for file in files:
                 file_path = os.path.join(root, file)
                 if self.ignore_enabled and self.ignore_matcher.is_ignored(file_path):
+                    self.files_ignored += 1
                     if limit_files:
                         import sys
                         try:
@@ -1083,17 +1129,21 @@ class Scanner:
                         sys.stderr.write(f"Warning: Target path '{rel_path}' is ignored in .ghostcheckignore. Use --no-ignore to force scan.\n")
                     continue
                 
-                # Check cache (bypass when validate_secrets is active so _raw_value is available)
+                # Check cache (bypass when --no-cache or validate_secrets is active so _raw_value is available)
                 fp = self._get_file_fingerprint(file_path)
-                if not bypass_cache_for_validation and fp in self.results_cache:
+                if use_cache and not bypass_cache_for_validation and fp in self.results_cache:
                     self.cache_hits += 1
                     if os.getenv("GHOSTCHECK_DEBUG") == "1":
                         print(f"[DEBUG] Cache hit for {file_path}")
-                    cached_findings = self.results_cache.get(fp, [])
+                    with self._cache_lock:
+                        cached_findings = self.results_cache.pop(fp, [])
+                        self.results_cache[fp] = cached_findings
                     cached_results.extend([dict(f) for f in cached_findings])
                 else:
                     files_to_scan.append(file_path)
                 all_files.append(file_path)
+
+        self.files_scanned = len(all_files)
 
         raw_findings = list(cached_results)
 
@@ -1166,6 +1216,8 @@ class Scanner:
                         logger.debug("Repo-level git history scan failed for %s: %s", getattr(plugin, 'name', 'unknown'), e)
         
         # v0.6.0: Inline suppression and Baseline filter
-        return self._post_process(raw_findings)
+        final_findings = self._post_process(raw_findings)
+        self.scan_duration_s = round(time.perf_counter() - scan_start, 3)
+        return final_findings
 
 

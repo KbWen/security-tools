@@ -1,18 +1,35 @@
 import json
 import os
+import re
 import threading
 import logging
 import urllib.error
-try:
-    import requests
-except ImportError:
-    requests = None
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import read_file_text
 
 logger = logging.getLogger(__name__)
 
+
+def _get_requests():
+    if "requests" in globals():
+        return globals()["requests"]
+    try:
+        import requests as _req
+        globals()["requests"] = _req
+        return _req
+    except ImportError:
+        globals()["requests"] = None
+        return None
+
+
+def __getattr__(name):
+    if name == "requests":
+        return _get_requests()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 class VulnScanner(BaseScannerPlugin):
+    plugin_name = "vulnscanner"
 
     @property
     def name(self) -> str:
@@ -47,6 +64,8 @@ class VulnScanner(BaseScannerPlugin):
         self.cache_dir = os.path.expanduser("~/.ghostcheck/cache")
         self.cache_file = self.cache_file or os.path.join(self.cache_dir, "osv_cache.json")
         self._cache_lock = threading.Lock()
+        self._cache_dirty = False
+        self._batch_depth = 0
         self._load_cache()
 
     def _load_cache(self):
@@ -105,14 +124,83 @@ class VulnScanner(BaseScannerPlugin):
                 "timestamp": datetime.now().isoformat(),
                 "data": data
             }
-            self._save_cache_unlocked()
+            if self._batch_depth > 0:
+                self._cache_dirty = True
+            else:
+                self._save_cache_unlocked()
+
+    def _enter_batch(self):
+        with self._cache_lock:
+            self._batch_depth += 1
+
+    def _exit_batch(self):
+        with self._cache_lock:
+            if self._batch_depth > 0:
+                self._batch_depth -= 1
+            if self._batch_depth == 0 and self._cache_dirty:
+                self._save_cache_unlocked()
+                self._cache_dirty = False
+
+    @staticmethod
+    def _extract_osv_severity(vuln: Dict[str, Any]) -> str:
+        db_spec = vuln.get("database_specific")
+        if isinstance(db_spec, dict):
+            raw_sev = str(db_spec.get("severity") or "").upper()
+            if raw_sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+                return raw_sev
+            if raw_sev == "MODERATE":
+                return "MEDIUM"
+        sev_list = vuln.get("severity")
+        if isinstance(sev_list, list):
+            for entry in sev_list:
+                if not isinstance(entry, dict):
+                    continue
+                score_str = str(entry.get("score") or "").strip()
+                if not score_str:
+                    continue
+                if score_str.upper().startswith("CVSS:"):
+                    logger.debug(
+                        "OSV CVSS vector string %r for %s; using fallback severity HIGH",
+                        score_str,
+                        vuln.get("id"),
+                    )
+                    continue
+                try:
+                    score = float(score_str)
+                    if score >= 9.0:
+                        return "CRITICAL"
+                    if score >= 7.0:
+                        return "HIGH"
+                    if score >= 4.0:
+                        return "MEDIUM"
+                    if score > 0:
+                        return "LOW"
+                except ValueError as e:
+                    logger.debug(
+                        "Unparsed OSV severity score %r for %s: %s",
+                        score_str,
+                        vuln.get("id"),
+                        e,
+                    )
+        return "HIGH"
+
+    @staticmethod
+    def _find_json_key_line(content: str, key: str) -> int:
+        pat = re.compile(rf'"{re.escape(key)}"\s*:')
+        for idx, line in enumerate(content.splitlines(), 1):
+            if pat.search(line):
+                return idx
+        return 1
 
     def _query_osv(self, package_name, version, ecosystem):
         cached_data = self._get_cached(ecosystem, package_name, version)
         if cached_data is not None:
             return cached_data
 
-        if self.offline or requests is None:
+        if self.offline:
+            return None
+        req = _get_requests()
+        if req is None:
             return None
         
         payload = {
@@ -123,7 +211,7 @@ class VulnScanner(BaseScannerPlugin):
             }
         }
         try:
-            response = requests.post(
+            response = req.post(
                 self.OSV_API_URL, 
                 json=payload, 
                 timeout=self.timeout, 
@@ -153,7 +241,7 @@ class VulnScanner(BaseScannerPlugin):
                 if self._consecutive_net_failures >= 2:
                     self.offline = True
             logger.debug("OSV API request failed with HTTP %s: %s", e.code, e)
-        except requests.RequestException as e:
+        except req.RequestException as e:
             resp = getattr(e, 'response', None)
             if resp is not None and hasattr(resp, 'status_code') and 400 <= resp.status_code < 500:
                 logger.debug("OSV request client error %s for %s==%s: %s", resp.status_code, package_name, version, e)
@@ -180,94 +268,97 @@ class VulnScanner(BaseScannerPlugin):
 
     def scan_file(self, file_path):
         findings = []
-        filename = os.path.basename(file_path)
-        
-        if filename == "requirements.txt":
-            findings.extend(self._scan_requirements(file_path))
-        elif filename == "package.json":
-            findings.extend(self._scan_package_json(file_path))
-            
+        filename = os.path.basename(file_path).lower()
+        self._enter_batch()
+        try:
+            if filename == "requirements.txt":
+                findings.extend(self._scan_requirements(file_path))
+            elif filename == "package.json":
+                findings.extend(self._scan_package_json(file_path))
+        finally:
+            self._exit_batch()
         return findings
 
     def _scan_requirements(self, file_path):
         findings = []
-        with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
-            for i, line in enumerate(f):
-                line = line.strip()
-                if not line or line.startswith('#'):
-                    continue
-                
-                # Strip inline comments, environment markers, and --hash options
-                line = line.split('#', 1)[0].strip()
-                line = line.split(';', 1)[0].strip()
-                line = line.split('--hash', 1)[0].strip()
-                if not line:
-                    continue
+        content = read_file_text(file_path)
+        for i, line in enumerate(content.splitlines()):
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
 
-                # Simple parser for name==version
-                if '==' in line:
-                    parts = line.split('==')
-                    if len(parts) == 2:
-                        name, version = parts[0].strip(), parts[1].strip()
-                        name = name.split('[', 1)[0].strip()
-                        version = version.strip(" \t'\"")
-                        res = self._query_osv(name, version, "PyPI")
-                        if res and 'vulns' in res:
-                            for v in res['vulns']:
-                                findings.append({
-                                    "file": file_path,
-                                    "line": i + 1,
-                                    "name": "cve_dependency_vulnerability",
-                                    "severity": "HIGH",
-                                    "package": name,
-                                    "version": version,
-                                    "vuln_id": v.get('id'),
-                                    "message": f"Vulnerability {v.get('id')} found in {name}=={version}: {v.get('summary', 'No summary available')}",
-                                    "remediation": f"Update {name} to a fixed version."
-                                })
+            # Strip inline comments, environment markers, and --hash options
+            line = line.split('#', 1)[0].strip()
+            line = line.split(';', 1)[0].strip()
+            line = line.split('--hash', 1)[0].strip()
+            if not line:
+                continue
+
+            # Simple parser for name==version
+            if '==' in line:
+                parts = line.split('==')
+                if len(parts) == 2:
+                    name, version = parts[0].strip(), parts[1].strip()
+                    name = name.split('[', 1)[0].strip()
+                    version = version.strip(" \t'\"")
+                    res = self._query_osv(name, version, "PyPI")
+                    if res and 'vulns' in res:
+                        for v in res['vulns']:
+                            findings.append({
+                                "file": file_path,
+                                "line": i + 1,
+                                "name": "cve_dependency_vulnerability",
+                                "severity": self._extract_osv_severity(v),
+                                "package": name,
+                                "version": version,
+                                "vuln_id": v.get('id'),
+                                "message": f"Vulnerability {v.get('id')} found in {name}=={version}: {v.get('summary', 'No summary available')}",
+                                "remediation": f"Update {name} to a fixed version."
+                            })
         return findings
 
     def _scan_package_json(self, file_path):
         findings = []
         try:
-            with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
-                data = json.load(f)
-                deps = data.get('dependencies', {})
-                if not isinstance(deps, dict): deps = {}
-                dev_deps = data.get('devDependencies', {})
-                if not isinstance(dev_deps, dict): dev_deps = {}
-                for name, version in {**deps, **dev_deps}.items():
-                    if not isinstance(version, str):
-                        continue
-                    ver_lower = version.strip().lower()
-                    if (ver_lower.startswith('workspace:') or
-                        ver_lower.startswith('file:') or
-                        ver_lower.startswith('link:') or
-                        ver_lower.startswith('portal:') or
-                        ver_lower.startswith('npm:') or
-                        ver_lower.startswith('git+') or
-                        ver_lower.startswith('github:') or
-                        '://' in ver_lower or
-                        ver_lower in ('*', 'latest', 'next')):
-                        continue
-                    # Clean version (handle spaces after operators like ">= 1.0.0")
-                    clean_version = version.strip().lstrip('^~<>=').strip().split(' ')[0]
-                    if not clean_version:
-                        continue
-                    res = self._query_osv(name, clean_version, "npm")
-                    if res and 'vulns' in res:
-                        for v in res['vulns']:
-                            findings.append({
-                                "file": file_path,
-                                "line": 0, # JSON level
-                                "name": "cve_dependency_vulnerability",
-                                "severity": "HIGH",
-                                "package": name,
-                                "version": clean_version,
-                                "vuln_id": v.get('id'),
-                                "message": f"Vulnerability {v.get('id')} found in npm package {name}@{clean_version}: {v.get('summary')}",
-                                "remediation": f"Update npm package {name} to a fixed version."
-                            })
+            content = read_file_text(file_path)
+            data = json.loads(content)
+            deps = data.get('dependencies', {})
+            if not isinstance(deps, dict): deps = {}
+            dev_deps = data.get('devDependencies', {})
+            if not isinstance(dev_deps, dict): dev_deps = {}
+            for name, version in {**deps, **dev_deps}.items():
+                if not isinstance(version, str):
+                    continue
+                ver_lower = version.strip().lower()
+                if (ver_lower.startswith('workspace:') or
+                    ver_lower.startswith('file:') or
+                    ver_lower.startswith('link:') or
+                    ver_lower.startswith('portal:') or
+                    ver_lower.startswith('npm:') or
+                    ver_lower.startswith('git+') or
+                    ver_lower.startswith('github:') or
+                    '://' in ver_lower or
+                    ver_lower in ('*', 'latest', 'next')):
+                    continue
+                # Clean version (handle spaces after operators like ">= 1.0.0")
+                clean_version = version.strip().lstrip('^~<>=').strip().split(' ')[0]
+                if not clean_version:
+                    continue
+                res = self._query_osv(name, clean_version, "npm")
+                if res and 'vulns' in res:
+                    pkg_line = self._find_json_key_line(content, name)
+                    for v in res['vulns']:
+                        findings.append({
+                            "file": file_path,
+                            "line": pkg_line,
+                            "name": "cve_dependency_vulnerability",
+                            "severity": self._extract_osv_severity(v),
+                            "package": name,
+                            "version": clean_version,
+                            "vuln_id": v.get('id'),
+                            "message": f"Vulnerability {v.get('id')} found in npm package {name}@{clean_version}: {v.get('summary')}",
+                            "remediation": f"Update npm package {name} to a fixed version."
+                        })
         except Exception as e:
             # Log file parsing errors
             logger.debug(f"Error parsing package.json: {file_path} - {e}")

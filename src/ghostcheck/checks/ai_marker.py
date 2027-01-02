@@ -6,10 +6,12 @@ import threading
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, read_file_text
 
 logger = logging.getLogger(__name__)
 
 class AIMarker(BaseScannerPlugin):
+    plugin_name = "ai_marker_logic_scanner"
     def __init__(self, root_path: str = None):
         self.root_path = os.path.realpath(root_path) if root_path else os.getcwd()
         self._git_scanned = False
@@ -50,8 +52,7 @@ class AIMarker(BaseScannerPlugin):
                 continue
                 
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
+                content = read_file_text(file_path)
                 findings.extend(self.scan_file_comments(file_path, content))
             except Exception as e:
                 logger.debug("Error reading source file %s in AIMarker: %s", file_path, e)
@@ -91,6 +92,7 @@ class AIMarker(BaseScannerPlugin):
         )
         
         detected_lines = set()
+        line_index = LineIndex(content)
         
         for p in multiline_patterns:
             for match in p.finditer(content):
@@ -98,7 +100,7 @@ class AIMarker(BaseScannerPlugin):
                 keyword_match = ai_keywords_pattern.search(block_content)
                 if keyword_match:
                     start_offset = match.start()
-                    line_num = content.count('\n', 0, start_offset) + 1
+                    line_num = line_index.line_of(start_offset)
                     detected_lines.add(line_num)
                     tool = keyword_match.group(1) if keyword_match.groups() and keyword_match.group(1) else "AI Tool"
                     

@@ -4,10 +4,12 @@ import logging
 from typing import List, Dict, Any
 from collections import Counter
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, get_cached_file_content
 
 logger = logging.getLogger(__name__)
 
 class ContextInflationDetector(BaseScannerPlugin):
+    plugin_name = "context_inflation_detector"
     @property
     def name(self) -> str:
         return "context_inflation_detector"
@@ -18,6 +20,11 @@ class ContextInflationDetector(BaseScannerPlugin):
 
     def _read_file_safely(self, file_path: str, max_size: int = 10 * 1024 * 1024) -> str:
         """Reads file with path safety checks, size limits, binary pre-filtering, and streaming-based line truncation."""
+        cached = get_cached_file_content(file_path)
+        # Only reuse Scanner's pre-read content if no line hit the 10,000-char AC-S8 truncation cap;
+        # otherwise fall back to raw streaming disk read so payloads past column 10,000 are never lost.
+        if cached is not None and all(len(ln) < 10000 for ln in cached.split('\n')):
+            return cached[:max_size]
         try:
             if not os.path.exists(file_path):
                 return ""
@@ -84,10 +91,11 @@ class ContextInflationDetector(BaseScannerPlugin):
         # Excludes legitimate CJK full-width space (\u3000) and emoji variation selectors (\ufe00-\ufe0f)
         zw_chars_class = r'[\u200b-\u200f\ufeff\u202a-\u202e\u2060-\u2069\u180e\u00ad\u200a\u202f\u205f\u3164\u115f\u1160\U000e0020-\U000e007f\U000e0100-\U000e01ef\U0001d173-\U0001d17a]'
         
+        line_index = LineIndex(content)
         consecutive_zw_match = re.search(zw_chars_class + r'{51,}', content)
         if consecutive_zw_match:
             idx = consecutive_zw_match.start()
-            line = content[:idx].count('\n') + 1
+            line = line_index.line_of(idx)
             findings.append({
                 "file": file_path,
                 "line": line,
@@ -120,7 +128,7 @@ class ContextInflationDetector(BaseScannerPlugin):
             whitespace_match = re.search(r'\s{1001,}', content)
             if whitespace_match:
                 idx = whitespace_match.start()
-                line = content[:idx].count('\n') + 1
+                line = line_index.line_of(idx)
                 findings.append({
                     "file": file_path,
                     "line": line,

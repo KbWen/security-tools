@@ -3,6 +3,7 @@ import os
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, read_file_text
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ def _strip_yaml_comment(line: str) -> str:
 
 
 class CIAuditor(BaseScannerPlugin):
+    plugin_name = "ci_auditor"
     _GHA_WRITE_ALL_META = {
         "name": "gha_write_all_permission",
         "severity": "HIGH",
@@ -104,8 +106,7 @@ class CIAuditor(BaseScannerPlugin):
             
             if is_ci or is_mobile_cfg:
                 try:
-                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
+                    content = read_file_text(file_path)
                     findings.extend(self.scan_file(file_path, content))
                 except Exception as e:
                     logger.debug("Failed to scan %s: %s", file_path, e)
@@ -251,6 +252,7 @@ class CIAuditor(BaseScannerPlugin):
         elif is_fastlane:
             patterns = self.mobile_ci_patterns
 
+        line_index = LineIndex(content)
         for p in patterns:
             for match in re.finditer(p['pattern'], content, re.IGNORECASE):
                 start_offset = match.start()
@@ -264,14 +266,14 @@ class CIAuditor(BaseScannerPlugin):
                 if current_line.startswith('#'):
                     continue
 
-                line_idx = content.count('\n', 0, start_offset)
+                line_num = line_index.line_of(start_offset)
                 if p['name'] == 'fastlane_hardcoded_password':
                     key_name = match.group(1)
                     raw_secret = match.group(3)
                     masked = raw_secret[:4] + "*" * (len(raw_secret) - 8) + raw_secret[-4:] if len(raw_secret) > 8 else "****"
                     findings.append({
                         "file": file_path,
-                        "line": line_idx + 1,
+                        "line": line_num,
                         "name": p['name'],
                         "severity": p['severity'],
                         "suggestion": p['suggestion'],
@@ -284,7 +286,7 @@ class CIAuditor(BaseScannerPlugin):
                 
                 findings.append({
                     "file": file_path,
-                    "line": line_idx + 1,
+                    "line": line_num,
                     "name": p['name'],
                     "severity": p['severity'],
                     "suggestion": p['suggestion'],
@@ -295,10 +297,10 @@ class CIAuditor(BaseScannerPlugin):
         if is_fastlane:
             m_match = re.search(r'(?m)^\s*match(?:\s*\(|\s+)', content)
             if m_match and not re.search(r'\bgit_url\b', content):
-                line_idx = content.count('\n', 0, m_match.start())
+                line_num = line_index.line_of(m_match.start())
                 findings.append({
                     "file": file_path,
-                    "line": line_idx + 1,
+                    "line": line_num,
                     "name": "fastlane_match_git_url_missing",
                     "severity": "INFO",
                     "suggestion": "Specify git_url explicitly for Fastlane Match using a secure private repository.",

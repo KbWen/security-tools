@@ -5,14 +5,27 @@ import re
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, read_file_text
 
 logger = logging.getLogger(__name__)
 
 
-try:
-    import esprima
-except ImportError:
-    esprima = None
+def _get_esprima():
+    if "esprima" in globals():
+        return globals()["esprima"]
+    try:
+        import esprima as _esp
+        globals()["esprima"] = _esp
+        return _esp
+    except ImportError:
+        globals()["esprima"] = None
+        return None
+
+
+def __getattr__(name):
+    if name == "esprima":
+        return _get_esprima()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Match potential key/token candidates (base64, hex, or typical high-density strings)
 TOKEN_CANDIDATE_PAT = re.compile(r'\b[a-zA-Z0-9+/=_-]{20,512}\b')
@@ -415,14 +428,17 @@ class PythonDataExfiltrationVisitor(ast.NodeVisitor):
     def _is_sensitive_path(self, path: str) -> bool:
         path = path.lower()
         normalized = path.replace('\\', '/')
-        parts = normalized.split('/')
-        sensitive_parts = ['.env', '.ssh', '.aws', 'id_rsa', 'credentials', 'passwd', 'shadow']
+        parts = [p for p in re.split(r'[/\\"\'\s(),;:=]+', normalized) if p]
         for p in parts:
+            if any(x in p for x in ('.example', '.template', '.dist', '.pub')):
+                continue
             if p == 'sam' and ('config/sam' in normalized or 'system32' in normalized or normalized == 'sam'):
                 return True
-            if any(s in p for s in sensitive_parts):
-                if any(x in p for x in ['.example', '.template', '.dist', '.pub']):
-                    continue
+            if p == '.env' or p.startswith('.env.'):
+                return True
+            if p in ('.ssh', '.aws', 'id_rsa', 'id_ed25519', 'passwd', 'shadow', 'credentials') or p.endswith('.canary'):
+                return True
+            if p.startswith(('id_rsa', 'credentials.')) and not p.endswith(('.py', '.js', '.ts', '.tsx', '.jsx', '.css', '.scss')):
                 return True
         return False
 
@@ -714,7 +730,11 @@ class PythonDataExfiltrationVisitor(ast.NodeVisitor):
         if node.decorator_list:
             for dec in node.decorator_list:
                 dec_name = self._resolve_name(dec)
-                if any(x in dec_name for x in ['mcp.tool', 'mcp.image', 'mcp.resource', 'fastmcp.tool', 'tool']):
+                if (
+                    dec_name in ('tool', 'mcp_tool', 'agent_tool')
+                    or dec_name.endswith('.tool')
+                    or any(x in dec_name for x in ('mcp.tool', 'mcp.image', 'mcp.resource', 'fastmcp.tool'))
+                ):
                     is_mcp = True
                     break
 
@@ -1139,7 +1159,7 @@ class JsDataExfiltrationVisitor:
         self.validated_vars = set()
         self.in_validation_context = False
         file_lower = os.path.basename(file_path).lower()
-        self.has_mcp = 'mcp' in file_lower or 'tool' in file_lower
+        self.has_mcp = 'mcp' in file_lower
 
     def push_scope(self):
         self.scopes.append({})
@@ -1240,14 +1260,17 @@ class JsDataExfiltrationVisitor:
     def _is_sensitive_path(self, path: str) -> bool:
         path = path.lower()
         normalized = path.replace('\\', '/')
-        parts = normalized.split('/')
-        sensitive_parts = ['.env', '.ssh', '.aws', 'id_rsa', 'credentials', 'passwd', 'shadow']
+        parts = [p for p in re.split(r'[/\\"\'\s(),;:=]+', normalized) if p]
         for p in parts:
+            if any(x in p for x in ('.example', '.template', '.dist', '.pub')):
+                continue
             if p == 'sam' and ('config/sam' in normalized or 'system32' in normalized or normalized == 'sam'):
                 return True
-            if any(s in p for s in sensitive_parts):
-                if any(x in p for x in ['.example', '.template', '.dist', '.pub']):
-                    continue
+            if p == '.env' or p.startswith('.env.'):
+                return True
+            if p in ('.ssh', '.aws', 'id_rsa', 'id_ed25519', 'passwd', 'shadow', 'credentials') or p.endswith('.canary'):
+                return True
+            if p.startswith(('id_rsa', 'credentials.')) and not p.endswith(('.py', '.js', '.ts', '.tsx', '.jsx', '.css', '.scss')):
                 return True
         return False
 
@@ -1729,6 +1752,7 @@ class JsDataExfiltrationVisitor:
 
 
 class DataExfiltrationDetector(BaseScannerPlugin):
+    plugin_name = "data_exfiltration_detector"
 
     @property
     def name(self) -> str:
@@ -1746,8 +1770,7 @@ class DataExfiltrationDetector(BaseScannerPlugin):
                 continue
 
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
+                content = read_file_text(file_path)
             except Exception as e:
                 logger.debug(f"Failed to read file {file_path}: {e}", exc_info=True)
                 continue
@@ -1772,22 +1795,24 @@ class DataExfiltrationDetector(BaseScannerPlugin):
                     # AST parsing fails (e.g. syntax error), fallback to text scan
                     logger.debug(f"Python AST parse failed for {file_path}, falling back to text scan: {e}", exc_info=True)
 
-            elif ext in ['.js', '.ts', '.jsx', '.tsx'] and esprima is not None:
-                try:
+            elif ext in ['.js', '.ts', '.jsx', '.tsx']:
+                esp = _get_esprima()
+                if esp is not None:
                     try:
-                        tree = esprima.parseModule(content, loc=True)
-                    except Exception:
-                        tree = esprima.parseScript(content, loc=True)
+                        try:
+                            tree = esp.parseModule(content, loc=True)
+                        except Exception:
+                            tree = esp.parseScript(content, loc=True)
 
-                    visitor = JsDataExfiltrationVisitor(file_path)
-                    visitor.walk(tree)
-                    for fnd in visitor.findings:
-                        key = (fnd["line"], fnd["name"])
-                        reported.add(key)
-                        findings.append(fnd)
-                except Exception as e:
-                    # Fallback to text scan on esprima exceptions
-                    logger.debug(f"JS/TS AST parse failed for {file_path}, falling back to text scan: {e}", exc_info=True)
+                        visitor = JsDataExfiltrationVisitor(file_path)
+                        visitor.walk(tree)
+                        for fnd in visitor.findings:
+                            key = (fnd["line"], fnd["name"])
+                            reported.add(key)
+                            findings.append(fnd)
+                    except Exception as e:
+                        # Fallback to text scan on esprima exceptions
+                        logger.debug(f"JS/TS AST parse failed for {file_path}, falling back to text scan: {e}", exc_info=True)
 
             # 2. Text-Based Regex Scanning (always run as defense-in-depth)
             text_findings = self.scan_text(file_path, content)
@@ -1808,14 +1833,17 @@ class DataExfiltrationDetector(BaseScannerPlugin):
     def _is_sensitive_path(self, path: str) -> bool:
         path = path.lower()
         normalized = path.replace('\\', '/')
-        parts = normalized.split('/')
-        sensitive_parts = ['.env', '.ssh', '.aws', 'id_rsa', 'credentials', 'passwd', 'shadow']
+        parts = [p for p in re.split(r'[/\\"\'\s(),;:=]+', normalized) if p]
         for p in parts:
+            if any(x in p for x in ('.example', '.template', '.dist', '.pub')):
+                continue
             if p == 'sam' and ('config/sam' in normalized or 'system32' in normalized or normalized == 'sam'):
                 return True
-            if any(s in p for s in sensitive_parts):
-                if any(x in p for x in ['.example', '.template', '.dist', '.pub']):
-                    continue
+            if p == '.env' or p.startswith('.env.'):
+                return True
+            if p in ('.ssh', '.aws', 'id_rsa', 'id_ed25519', 'passwd', 'shadow', 'credentials') or p.endswith('.canary'):
+                return True
+            if p.startswith(('id_rsa', 'credentials.')) and not p.endswith(('.py', '.js', '.ts', '.tsx', '.jsx', '.css', '.scss')):
                 return True
         return False
 
@@ -1829,13 +1857,13 @@ class DataExfiltrationDetector(BaseScannerPlugin):
         findings = []
         lines = content.splitlines()
         file_lower = os.path.basename(file_path).lower()
-        has_mcp_import = any(x in content for x in ['import mcp', 'require("mcp")', "require('mcp')", 'fastmcp']) or 'mcp' in file_lower or 'tool' in file_lower
+        has_mcp_import = any(x in content for x in ['import mcp', 'require("mcp")', "require('mcp')", 'fastmcp', '@modelcontextprotocol']) or 'mcp' in file_lower
         tainted_vars = set()
         metadata_vars = set()
 
         # Pass 1: Identify tainted variables (assignments from env or high-entropy or sensitive names)
-        # Regex updated to support TypeScript type annotations optional syntax (e.g. const conf: Config = ...)
-        assign_pat = re.compile(r'\b(?:const|let|var)?\s*([a-zA-Z0-9_]+)(?:\s*:\s*[a-zA-Z0-9_|<>\[\]\s]+)?\s*=\s*(.*)')
+        # Negative lookbehind/lookahead ensures == comparisons are never treated as assignments
+        assign_pat = re.compile(r'\b(?:const|let|var)?\s*([a-zA-Z0-9_]+)(?:\s*:\s*[a-zA-Z0-9_|<>\[\]\s]+)?\s*(?<![=!<>])=(?!=)\s*(.*)')
         for line in lines:
             trimmed = line.strip()
             if trimmed.startswith('#') or trimmed.startswith('//') or trimmed.startswith('*'):
@@ -1863,11 +1891,12 @@ class DataExfiltrationDetector(BaseScannerPlugin):
                     metadata_vars.add(var_name)
 
         # Pass 2: Match LLM calls and extract full parenthesized arguments list
+        line_index = LineIndex(content)
         llm_api_pat = re.compile(r'\b(completions\.create|messages\.create|invoke|generateContent)\b')
         for m in llm_api_pat.finditer(content):
             api_name = m.group(1)
             start_idx = m.start()
-            line_num = content[:start_idx].count('\n') + 1
+            line_num = line_index.line_of(start_idx)
 
             # Extract the parenthesized block starting after the match
             args_content = ""

@@ -2,10 +2,12 @@ import re
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, read_file_text
 
 logger = logging.getLogger(__name__)
 
 class DartASTScanner(BaseScannerPlugin):
+    plugin_name = "dartastsecretscanner"
 
     @property
     def name(self) -> str:
@@ -21,8 +23,7 @@ class DartASTScanner(BaseScannerPlugin):
             if not file_path.lower().endswith('.dart'):
                 continue
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
+                content = read_file_text(file_path)
 
                 findings.extend(self.scan_file(file_path, content))
 
@@ -45,6 +46,7 @@ class DartASTScanner(BaseScannerPlugin):
         # Matches: const key = "value" or String key = "value" or var key = 'value' or key: "value"
         assignment_pattern = re.compile(r'(?:(?:const|final|String\??|var|late)\s+)*(\w+)\s*[:=]\s*(["\'])([^"\'\r\n]+)\2')
         
+        line_index = LineIndex(content)
         for match in assignment_pattern.finditer(content):
             var_name = match.group(1)
             var_value = match.group(3)
@@ -60,7 +62,7 @@ class DartASTScanner(BaseScannerPlugin):
                         
                         findings.append({
                             "file": file_path,
-                            "line": content.count('\n', 0, match.start()) + 1,
+                            "line": line_index.line_of(match.start()),
                             "severity": pattern.get('severity', 'CRITICAL'),
                             "name": f"Dart Hardcoded {pattern.get('name', 'Secret')}",
                             "message": f"Potential {pattern.get('name', 'Secret')} found in Dart variable '{var_name}'.",
@@ -80,7 +82,7 @@ class DartASTScanner(BaseScannerPlugin):
         for match in re.finditer(print_pattern, content):
             findings.append({
                 "file": file_path,
-                "line": content.count('\n', 0, match.start()) + 1,
+                "line": line_index.line_of(match.start()),
                 "severity": "MEDIUM",
                 "name": "Dart Leaky Print",
                 "message": f"Sensitive variable '{match.group(1)}' is being printed to console.",

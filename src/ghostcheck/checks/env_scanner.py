@@ -3,10 +3,12 @@ import re
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import read_file_text
 
 logger = logging.getLogger(__name__)
 
 class EnvScanner(BaseScannerPlugin):
+    plugin_name = "envscanner"
 
     @property
     def name(self) -> str:
@@ -29,8 +31,7 @@ class EnvScanner(BaseScannerPlugin):
                 continue
                 
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
+                content = read_file_text(file_path)
 
                 findings.extend(self.scan_file(file_path, content))
 

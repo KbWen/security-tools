@@ -3,10 +3,12 @@ import os
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, read_file_text
 
 logger = logging.getLogger(__name__)
 
 class FirebaseRulesAuditor(BaseScannerPlugin):
+    plugin_name = "firebaserulesauditor"
 
     @property
     def name(self) -> str:
@@ -24,8 +26,7 @@ class FirebaseRulesAuditor(BaseScannerPlugin):
             if not is_rules:
                 continue
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
+                content = read_file_text(file_path)
 
                 findings.extend(self.scan_file(file_path, content))
 
@@ -108,16 +109,17 @@ class FirebaseRulesAuditor(BaseScannerPlugin):
         if not is_rules:
             return []
 
+        line_index = LineIndex(content)
         if 'database.rules.json' in path_lower:
             cleaned_json = self._strip_rules_comments(content)
             rtdb_p = self.rules_patterns[3]
             for match in re.finditer(rtdb_p['pattern'], cleaned_json, re.IGNORECASE):
                 start_offset = match.start()
-                line_idx = content.count('\n', 0, start_offset)
+                line_num = line_index.line_of(start_offset)
                 context_preview = content[max(0, start_offset - 20):min(len(content), match.end() + 20)].replace('\n', ' ')
                 findings.append({
                     "file": file_path,
-                    "line": line_idx + 1,
+                    "line": line_num,
                     "name": rtdb_p['name'],
                     "severity": rtdb_p['severity'],
                     "suggestion": rtdb_p['suggestion'],
@@ -148,12 +150,12 @@ class FirebaseRulesAuditor(BaseScannerPlugin):
             if m_all:
                 ops = m_all.group(1)
                 start_offset = stmt_start + len(stmt_text) - len(stmt_text.lstrip())
-                line_idx = content.count('\n', 0, start_offset)
+                line_num = line_index.line_of(start_offset)
                 context_preview = content[max(0, start_offset - 20):min(len(content), stmt_start + m_all.end() + 20)].replace('\n', ' ')
                 if re.search(r'\b(?:read|get|list)\b', ops, re.IGNORECASE):
                     findings.append({
                         "file": file_path,
-                        "line": line_idx + 1,
+                        "line": line_num,
                         "name": read_meta['name'],
                         "severity": read_meta['severity'],
                         "suggestion": read_meta['suggestion'],
@@ -162,7 +164,7 @@ class FirebaseRulesAuditor(BaseScannerPlugin):
                 if re.search(r'\b(?:write|create|update|delete)\b', ops, re.IGNORECASE):
                     findings.append({
                         "file": file_path,
-                        "line": line_idx + 1,
+                        "line": line_num,
                         "name": write_meta['name'],
                         "severity": write_meta['severity'],
                         "suggestion": write_meta['suggestion'],
@@ -178,12 +180,12 @@ class FirebaseRulesAuditor(BaseScannerPlugin):
                     if re.search(r'!\s*\(?$', before_null):
                         continue
                     start_offset = stmt_start + m_allow.start()
-                    line_idx = content.count('\n', 0, start_offset)
+                    line_num = line_index.line_of(start_offset)
                     match_end = stmt_start + m_null.end()
                     context_preview = content[max(0, start_offset - 20):min(len(content), match_end + 20)].replace('\n', ' ')
                     findings.append({
                         "file": file_path,
-                        "line": line_idx + 1,
+                        "line": line_num,
                         "name": missing_auth_meta['name'],
                         "severity": missing_auth_meta['severity'],
                         "suggestion": missing_auth_meta['suggestion'],

@@ -3,6 +3,7 @@ import os
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, read_file_text
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ def _strip_yaml_comment(line: str) -> str:
 
 
 class IaCScanner(BaseScannerPlugin):
+    plugin_name = "iac_scanner"
     _K8S_SECRET_META = {
         "name": "hardcoded_secret_in_yaml",
         "severity": "HIGH",
@@ -86,8 +88,7 @@ class IaCScanner(BaseScannerPlugin):
             filename = file_path.replace('\\', '/').split('/')[-1]
             if any(filename.lower().endswith(ext) for ext in ['.tf', '.yaml', '.yml', '.tfstate', '.tfstate.backup']):
                 try:
-                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
+                    content = read_file_text(file_path)
                     findings.extend(self.scan_file(file_path, content))
                 except Exception as e:
                     logger.debug("Failed to scan %s: %s", file_path, e)
@@ -214,10 +215,10 @@ class IaCScanner(BaseScannerPlugin):
                 idx += 1
             block_content = content[m.end():idx - 1] if depth == 0 else content[m.end():]
             if "server_side_encryption_configuration" not in block_content:
-                line_idx = content.count('\n', 0, m.start())
+                line_num = LineIndex(content).line_of(m.start())
                 findings.append({
                     "file": file_path,
-                    "line": line_idx + 1,
+                    "line": line_num,
                     "name": "unencrypted_s3_bucket",
                     "severity": "LOW",
                     "suggestion": "Ensure server_side_encryption_configuration is enabled for S3 buckets.",
@@ -231,6 +232,7 @@ class IaCScanner(BaseScannerPlugin):
         path_lower = file_path.lower()
         is_tf = path_lower.endswith('.tf')
         is_yaml = path_lower.endswith('.yaml') or path_lower.endswith('.yml')
+        line_index = LineIndex(content) if (is_tf or is_yaml) else None
 
         if is_tf:
             for p in self.tf_patterns:
@@ -241,7 +243,7 @@ class IaCScanner(BaseScannerPlugin):
                     if line_prefix.startswith(('#', '//')):
                         continue
 
-                    line_idx = content.count('\n', 0, start_offset)
+                    line_num = line_index.line_of(start_offset)
                     if p['name'] == "hardcoded_aws_creds":
                         key_name = match.group(1)
                         raw_val = match.group(3).strip()
@@ -250,7 +252,7 @@ class IaCScanner(BaseScannerPlugin):
                         masked = self._mask_secret(raw_val)
                         findings.append({
                             "file": file_path,
-                            "line": line_idx + 1,
+                            "line": line_num,
                             "name": p['name'],
                             "severity": p['severity'],
                             "suggestion": p['suggestion'],
@@ -262,7 +264,7 @@ class IaCScanner(BaseScannerPlugin):
                     context_preview = content[max(0, start_offset):min(len(content), match.end())][:60].replace('\n', ' ')
                     findings.append({
                         "file": file_path,
-                        "line": line_idx + 1,
+                        "line": line_num,
                         "name": p['name'],
                         "severity": p['severity'],
                         "suggestion": p['suggestion'],
@@ -279,12 +281,12 @@ class IaCScanner(BaseScannerPlugin):
                         line_end = len(content)
                     if content[line_start:line_end].lstrip().startswith('#'):
                         continue
-                    line_idx = content.count('\n', 0, start_offset)
+                    line_num = line_index.line_of(start_offset)
                     context_preview = content[max(0, start_offset):min(len(content), match.end())][:60].replace('\n', ' ')
 
                     findings.append({
                         "file": file_path,
-                        "line": line_idx + 1,
+                        "line": line_num,
                         "name": p['name'],
                         "severity": p['severity'],
                         "suggestion": p['suggestion'],

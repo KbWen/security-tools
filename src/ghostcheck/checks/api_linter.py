@@ -3,10 +3,12 @@ import re
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, read_file_text, strip_comments_preserving_strings
 
 logger = logging.getLogger(__name__)
 
 class APILinter(BaseScannerPlugin):
+    plugin_name = "api_linter"
     def __init__(self):
         # Prevent ReDoS using non-greedy limited-length matching [\s\S]{0,N}?
         # This also supports matching configs split across lines.
@@ -50,57 +52,21 @@ class APILinter(BaseScannerPlugin):
             if not any(filename.endswith(ext) for ext in allowed_exts):
                 continue
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
+                content = read_file_text(file_path)
                 findings.extend(self.scan_content(file_path, content))
             except Exception as e:
                 logger.debug("Failed to scan %s: %s", file_path, e)
         return findings
 
     def _clean_comments(self, content: str, file_path: str) -> str:
-        ext = os.path.splitext(file_path)[1].lower()
-        
-        # 1. Multi-line comments / docstrings
-        # Replace the matches with spaces and newlines of equal length to preserve offsets
-        def replacer(m):
-            s = m.group(0)
-            return ''.join('\n' if c == '\n' else ' ' for c in s)
-            
-        multiline_patterns = [
-            re.compile(r'/\*([\s\S]*?)\*/'),
-            re.compile(r'<!--([\s\S]*?)-->'),
-            re.compile(r'<\#([\s\S]*?)\#>')
-        ]
-        if ext in ('.py', '.pyw'):
-            multiline_patterns.extend([
-                re.compile(r'"""([\s\S]*?)"""'),
-                re.compile(r"'''([\s\S]*?)'''")
-            ])
-            
-        for p in multiline_patterns:
-            content = p.sub(replacer, content)
-            
-        # 2. Single-line comments
-        # Replace from comment token to end of line with spaces (preserving newline)
-        def single_replacer(m):
-            return ''.join(' ' for _ in m.group(0))
-            
-        if ext in ('.py', '.yaml', '.yml', '.toml', '.ini', '.conf', '.cfg', '.sh', '.bash'):
-            content = re.sub(r'#.*', single_replacer, content)
-        elif ext in ('.js', '.ts', '.jsx', '.tsx', '.go', '.java', '.kt', '.php', '.cs', '.cpp', '.c', '.h', '.ps1'):
-            if ext == '.ps1':
-                content = re.sub(r'#.*', single_replacer, content)
-            else:
-                content = re.compile(r'^\s*#.*', re.MULTILINE).sub(single_replacer, content)
-            content = re.sub(r'//.*', single_replacer, content)
-            
-        return content
+        return strip_comments_preserving_strings(content, file_path)
 
     def scan_content(self, file_path, content):
         findings = []
         clean_content = self._clean_comments(content, file_path)
         clean_content_lower = clean_content.lower()
         is_stateless = any(kw in clean_content_lower for kw in ('jwt', 'bearer', 'oauth', 'authorization'))
+        line_index = LineIndex(content)
 
         for rule in self.rules:
             if rule['name'] == 'api_csrf_disabled' and is_stateless:
@@ -109,7 +75,7 @@ class APILinter(BaseScannerPlugin):
             for match in matches:
                 start_offset = match.start()
                 
-                line_idx = content.count('\n', 0, start_offset) + 1
+                line_idx = line_index.line_of(start_offset)
                 matched_text = match.group(0).strip()
                 
                 # Get the actual context line from original content for reporting

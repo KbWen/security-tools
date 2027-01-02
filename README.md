@@ -4,10 +4,10 @@
 
 **The ultra-fast, lightweight safety net for AI-assisted coding. Because AI agents are like toddlers with leaf blowers—highly productive, but prone to blowing your lawn furniture into the pool.**
 
-[![Version](https://img.shields.io/badge/version-1.3.5-blue.svg?style=flat-square)](https://github.com/KbWen/security-tools)
+[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg?style=flat-square)](https://github.com/KbWen/security-tools)
 [![Python](https://img.shields.io/badge/python-3.9+-yellow.svg?style=flat-square)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
-[![Tests Status](https://img.shields.io/badge/tests-670%20passed-brightgreen.svg?style=flat-square)](https://github.com/KbWen/security-tools/actions/workflows/ci.yml)
+[![Tests Status](https://img.shields.io/badge/tests-703%20passed-brightgreen.svg?style=flat-square)](https://github.com/KbWen/security-tools/actions/workflows/ci.yml)
 
 *Spot high-risk vulnerabilities, rogue agent prompts, and "ghost" security threats before your AI-generated code ships to production.*
 
@@ -42,6 +42,12 @@ By embedding lightweight, AST-powered safety checks right in your developer work
 ---
 
 ## ✨ Key Features & Highlights
+
+### 🚀 v1.4.0: Instant Onboarding, Engine Speedup & Epic 12 Precision Overhaul
+*   **Instant First-Run Experience (`ghostcheck demo` & Clear Verdicts):** Added a built-in offline `ghostcheck demo` subcommand so anyone can see real AI security findings in <1 second right after installing; added `--no-cache` for guaranteed fresh scans, clean `prog="ghostcheck"` `--help` quickstart examples, actionable `PASS`/`FAIL` exit verdicts with files-scanned & duration telemetry, and an explicit warning whenever `0` files are scanned due to `.ghostcheckignore` (preventing false "Project is clean" judgments).
+*   **Engine Architecture & Speedup (E12-F1 / E12-F2):** Added thread-local pre-read content passing (`src/ghostcheck/utils.py`) eliminating redundant disk I/O across 30+ text checkers and consistently enforcing AC-S8 10,000-char line truncation; replaced O(N×M) newline-counting loops with O(log L) `LineIndex`; added PEP 562 lazy loading for heavy third-party parsers (`esprima`, `requests`), static `plugin_name` registration (zero discovery-time instantiation side effects), per-project LRU-bounded results caching (`~/.ghostcheck/cache/projects/<hash>.json`), and multi-class/abstract-safe `PluginLoader`.
+*   **Deep Precision & Real-World False-Positive Elimination (E12-F3 / E12-F4):** Fixed high-impact real-repo false positives across `MultimodalPolyglotScanner` (anchored `opacity="0.5"`/`font-size="0.875rem"`, BOM stripping, >2 MB tail polyglot & UTF-16 EXIF), `DataExfiltrationDetector` (`@functools.lru_cache` & `box-shadow.css` fixes), `LogicAuditor` (`localStorage.getItem("profile")`, `is_production`, `email.includes("@")` fixes), `ShadowAIDetector` (`google.cloud`, `localhost:3000/v1`, JSONC `.vscode/extensions.json`), `PromptTemplateScanner` (`{"role": "assistant"}` JSON & defensive jailbreak), `DockerRiskChecker` (multi-stage final `USER` & `compose.yml`), `MobileConfigAuditor` (XML comments), `TamperAuditor` (minified/doc skips & `\brem\b`), `EntropyScanner` (`go.sum` & `endswith`), `RagMemoryAuditor` (qualified `chromadb.HttpClient` & >10 KB `.jsonl` chunk scan), `HallucinationChecker` (`Cargo.toml` Rust crates & anchored lines), `VulnScanner` (dynamic OSV CVSS severity & real `package.json` lines), `KillSwitchAuditor` (streaming sentinel breaks & JS non-LLM `.invoke`), `LethalTrifectaDetector` (AI-context INFO gating), `AgencyAuditor` (workflow `sudo`), and provider-specific secret vs entropy deduplication.
+*   **Cross-Platform CI Matrix (E12-F5):** Expanded GitHub Actions CI to test on both Linux and Windows (`windows-latest`) through Python 3.14.
 
 ### 🛡️ v1.3.5: Epic 11 Closure & Comprehensive Security/Core Audit Remediation
 *   **AISupplyChain & EnvEgress Precision (E11-F3):** Fixed `mcp_npm_package_unfixed` trailing-quote/multiline JSON & inline `npx` detection, eliminated `Dockerfile` `FROM org/image` false positives and `github.com.evil.com` URL bypasses; wired `EnvEgressGuard` Dockerfile egress checks, scoped Compose network isolation per-service, and exempted safe Python `env={"PATH": os.environ[...]}` allowlists while tracking 2-hop aliases.
@@ -160,7 +166,8 @@ GhostCheck provides dedicated commands to check specific risk vectors:
 
 | Capability | Command | Target | Description |
 | :--- | :--- | :--- | :--- |
-| **Full Security Scan** | `ghostcheck scan` | Entire Workspace / Git Diffs | Scans for secrets, IaC misconfigurations, MCP configs, and agent rules. |
+| **Instant Offline Demo** | `ghostcheck demo` | Bundled sample fixtures | Try GhostCheck in <1 second offline with zero setup to see real AI security findings. |
+| **Full Security Scan** | `ghostcheck scan` | Entire Workspace / Git Diffs | Scans for secrets, IaC misconfigurations, MCP configs, and agent rules (`--no-cache` for fresh scans). |
 | **Project Initialization** | `ghostcheck init` | `.ghostcheckignore`, `ghostcheck.toml` | Auto-detects framework preset and scaffolds config, hooks (`--hook`), or CI (`--ci`). |
 | **Check Catalog** | `ghostcheck list-checks` | Built-in Check Registry | Lists all 29 active security scanner modules and descriptions. |
 | **Honeypot Deployment** | `ghostcheck honeypot` | `.env.canary`, `aws_credentials.canary` | Deploys or cleans (`--clean`) decoy canary files to detect rogue agent crawling. |
@@ -172,10 +179,24 @@ GhostCheck provides dedicated commands to check specific risk vectors:
 
 ## 🛠️ Installation & Setup
 
-### 📦 Option A: Install from GitHub (Standard)
-Recommended for most users to get the latest stable release:
+### ⚡ Option 0: Zero-Install Instant Try (Recommended with `uvx`)
+Try GhostCheck or scan your current project immediately without installing anything globally:
 ```bash
-pip install git+https://github.com/KbWen/security-tools.git@v1.3.5
+# 1. See GhostCheck in action in <1 second (offline demo)
+uvx --from git+https://github.com/KbWen/security-tools.git@v1.4.0 ghostcheck demo
+
+# 2. Scan your current project right now
+uvx --from git+https://github.com/KbWen/security-tools.git@v1.4.0 ghostcheck scan .
+```
+
+### 📦 Option A: Install from GitHub (Standard — `pipx` or `pip`)
+Recommended for permanent CLI installation:
+```bash
+# Isolated CLI install with pipx (or uv tool install)
+pipx install git+https://github.com/KbWen/security-tools.git@v1.4.0
+
+# Or standard pip install
+pip install git+https://github.com/KbWen/security-tools.git@v1.4.0
 ```
 
 ### 🔨 Option B: Install from Source
@@ -212,20 +233,29 @@ If you are developing plugins, extending rule presets, or running tests:
 
 ## 🚀 Quick Start Guide
 
-### 1. Initialize Project Rules
-Generate a tailored `.ghostcheckignore` and `ghostcheck.toml` configuration with **Automatic Framework Detection**:
+### 1. Try the Instant Demo (Optional)
+Verify your installation and see sample AI security findings immediately:
 ```bash
-ghostcheck init
+ghostcheck demo
 ```
 
-### 2. Run an Immediate Scan
+### 2. Initialize Project Rules
+Generate a tailored `.ghostcheckignore` and `ghostcheck.toml` configuration with **Automatic Framework Detection** (add `--hook` to install a Git pre-commit guard automatically):
+```bash
+ghostcheck init --hook
+```
+
+### 3. Run an Immediate Scan
 Scan the workspace for any vulnerabilities:
 ```bash
-# Scan the entire project for all risks
+# Scan the entire project for all risks (shows Grade, files scanned, and PASS/FAIL Verdict)
 ghostcheck scan .
 
 # Scan ONLY the files you are about to commit (Blazing Fast for pre-commit)
 ghostcheck scan --staged
+
+# Force a fresh scan bypassing the per-project results cache
+ghostcheck scan . --no-cache
 
 # Compact output for single-line IDE / CLI inspection
 ghostcheck scan . --compact
@@ -238,7 +268,7 @@ ghostcheck scan . -q
 
 ## 🧪 Running Tests & Verification
 
-Verify that your installation is complete and all core scanners are functioning correctly by running the suite of 623 unit and integration tests.
+Verify that your installation is complete and all core scanners are functioning correctly by running the suite of 703 unit and integration tests.
 
 ### Using Pytest
 With your virtual environment active, execute `pytest`:
@@ -253,7 +283,7 @@ make test
 
 Expected output should show all tests passing:
 ```text
-============================= 623 passed in 38.42s =============================
+============================= 703 passed in 38.00s =============================
 ```
 
 ---

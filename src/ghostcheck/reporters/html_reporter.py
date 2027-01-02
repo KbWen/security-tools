@@ -5,6 +5,7 @@ from datetime import datetime
 from ..interfaces import BaseReporterPlugin
 
 class HTMLReporter(BaseReporterPlugin):
+    plugin_name = "html"
     @property
     def name(self) -> str:
         return "html"

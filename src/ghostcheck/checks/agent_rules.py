@@ -4,6 +4,7 @@ import os
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import read_file_text
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,7 @@ def _has_keyword(text: str, keyword: str) -> bool:
 
 
 class AgentRulesLinter(BaseScannerPlugin):
+    plugin_name = "agentruleslinter"
 
     @property
     def name(self) -> str:
@@ -57,8 +59,7 @@ class AgentRulesLinter(BaseScannerPlugin):
             )
             
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
+                content = read_file_text(file_path)
 
                 # Content-Aware Heuristics fallback: inspect content for AI instruction/directive patterns
                 if not is_rule_file:

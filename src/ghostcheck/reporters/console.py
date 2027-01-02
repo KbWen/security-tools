@@ -4,6 +4,7 @@ import sys
 from ..interfaces import BaseReporterPlugin
 
 class ConsoleReporter(BaseReporterPlugin):
+    plugin_name = "console"
     @property
     def name(self) -> str:
         return "console"
@@ -62,6 +63,10 @@ class ConsoleReporter(BaseReporterPlugin):
         is_compact = kwargs.get('compact', self.compact)
 
         if not findings:
+            files_scanned = kwargs.get('files_scanned')
+            files_ignored = kwargs.get('files_ignored', 0)
+            if files_scanned == 0 and files_ignored > 0:
+                return
             _print(f"\n{self._color(' [OK] ', 'INFO')} {self._color('No security issues found. Project is clean.', 'INFO')}\n")
             return
 

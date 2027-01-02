@@ -3,10 +3,12 @@ import re
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, read_file_text, strip_comments_preserving_strings
 
 logger = logging.getLogger(__name__)
 
 class LogicAuditor(BaseScannerPlugin):
+    plugin_name = "logicauditor"
 
     @property
     def name(self) -> str:
@@ -28,11 +30,8 @@ class LogicAuditor(BaseScannerPlugin):
             if not file_path.lower().endswith(allowed_exts):
                 continue
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
-
+                content = read_file_text(file_path)
                 findings.extend(self.scan_file(file_path, content))
-
             except Exception as e:
                 logger.debug("Failed to scan %s: %s", file_path, e)
         return findings
@@ -44,12 +43,12 @@ class LogicAuditor(BaseScannerPlugin):
     """
     def __init__(self):
         # Compiled patterns designed to prevent ReDoS (limit backtracking length with range)
-        # and support multiline scanning via [\s\S]
+        # and enforce word boundaries to avoid false positives on profile/props/is_production/submit
         self.logic_patterns = [
             {
                 "name": "potential_logic_bypass",
                 "pattern": re.compile(
-                    r'if\s*\(?[\s\S]{0,150}?(is_?premium|is_?pro|is_?subscribed|has_?subscription|vip_?level|is_?admin|debug|is_?dev|is_?test)',
+                    r'\bif\s*\(?[^\n;{]{0,120}?\b(is_?premium|is_?pro|is_?subscribed|has_?subscription|vip_?level|is_?admin|is_?debug|debug_?mode|is_?dev|is_?test)\b',
                     re.IGNORECASE
                 ),
                 "severity": "MEDIUM",
@@ -58,7 +57,7 @@ class LogicAuditor(BaseScannerPlugin):
             {
                 "name": "hardcoded_identity_bypass",
                 "pattern": re.compile(
-                    r'if\s*\(?[\s\S]{0,150}?(user_?id|email|username|\.id\b)[\s\S]{0,100}?(==?|===|!=|!==|in|\.includes|\.startsWith|\.endsWith)\s*[\(\[]?\s*["\']([^"\']+)["\']',
+                    r'\bif\s*\(?[^\n;{]{0,120}?\b(user_?id|email|username|user\.id|req\.id|account\.id)\b[^\n;{]{0,60}?(===|==|!==|!=|\bin\b)\s*[\(\[]?\s*["\']([^"\']+)["\']',
                     re.IGNORECASE
                 ),
                 "severity": "HIGH",
@@ -67,7 +66,7 @@ class LogicAuditor(BaseScannerPlugin):
             {
                 "name": "client_side_only_entitlement",
                 "pattern": re.compile(
-                    r'(localStorage|sessionStorage|cookie|document\.cookie)[\s\S]{0,150}?(plan|tier|sub|license|premium|pro)',
+                    r'\b(localStorage|sessionStorage|document\.cookie)\b[^\n;]{0,120}?\b(plan|tier|user_tier|subscription_tier|subscription|license|premium|is_?pro|pro_?plan|pro|entitlement)\b',
                     re.IGNORECASE
                 ),
                 "severity": "HIGH",
@@ -76,57 +75,22 @@ class LogicAuditor(BaseScannerPlugin):
         ]
 
     def _clean_comments(self, content: str, file_path: str) -> str:
-        ext = os.path.splitext(file_path)[1].lower()
-        
-        # 1. Multi-line comments / docstrings
-        # Replace the matches with spaces and newlines of equal length to preserve offsets
-        def replacer(m):
-            s = m.group(0)
-            return ''.join('\n' if c == '\n' else ' ' for c in s)
-            
-        multiline_patterns = [
-            re.compile(r'/\*([\s\S]*?)\*/'),
-            re.compile(r'<!--([\s\S]*?)-->'),
-            re.compile(r'<\#([\s\S]*?)\#>')
-        ]
-        if ext in ('.py', '.pyw'):
-            multiline_patterns.extend([
-                re.compile(r'"""([\s\S]*?)"""'),
-                re.compile(r"'''([\s\S]*?)'''")
-            ])
-            
-        for p in multiline_patterns:
-            content = p.sub(replacer, content)
-            
-        # 2. Single-line comments
-        # Replace from comment token to end of line with spaces (preserving newline)
-        def single_replacer(m):
-            return ''.join(' ' for _ in m.group(0))
-            
-        if ext in ('.py', '.yaml', '.yml', '.toml', '.ini', '.conf', '.cfg', '.sh', '.bash'):
-            content = re.sub(r'#.*', single_replacer, content)
-        elif ext in ('.js', '.ts', '.jsx', '.tsx', '.go', '.java', '.kt', '.php', '.cs', '.cpp', '.c', '.h', '.ps1'):
-            if ext == '.ps1':
-                content = re.sub(r'#.*', single_replacer, content)
-            else:
-                content = re.compile(r'^\s*#.*', re.MULTILINE).sub(single_replacer, content)
-            content = re.sub(r'//.*', single_replacer, content)
-            
-        return content
+        return strip_comments_preserving_strings(content, file_path)
 
     def scan_file(self, file_path, content):
         findings = []
         
         path_lower = file_path.lower().replace('\\', '/')
-        # Mobile heuristic expansion: include .dart, .swift, .kt, and directories like /lib/, /android/, /ios/
+        # Mobile/frontend heuristic: exclude backend /lib/ directories to prevent server-side FPs
         is_client_side = any(path_lower.endswith(ext) for ext in ['.jsx', '.tsx', '.vue', '.svelte', '.dart', '.swift', '.kt']) or \
-                         any(folder in path_lower for folder in ['/components/', '/views/', '/pages/', '/frontend/', '/lib/', '/android/', '/ios/', '/mobile/'])
+                         any(folder in path_lower for folder in ['/components/', '/views/', '/pages/', '/frontend/', '/android/', '/ios/', '/mobile/'])
                           
-        relevant_exts = ['.py', '.js', '.ts', '.jsx', '.tsx', '.go', '.dart', '.java', '.kt', '.php', '.swift']
+        relevant_exts = ['.py', '.js', '.ts', '.jsx', '.tsx', '.vue', '.svelte', '.go', '.dart', '.java', '.kt', '.php', '.swift']
         if not any(path_lower.endswith(ext) for ext in relevant_exts):
             return []
 
         clean_content = self._clean_comments(content, file_path)
+        line_index = LineIndex(content)
 
         for p in self.logic_patterns:
             if p['name'] == 'potential_logic_bypass' and not is_client_side:
@@ -135,7 +99,7 @@ class LogicAuditor(BaseScannerPlugin):
             for match in p['pattern'].finditer(clean_content):
                 start_offset = match.start()
                 
-                line_idx = content.count('\n', 0, start_offset) + 1
+                line_idx = line_index.line_of(start_offset)
                 matched_text = match.group(0).strip()
                 
                 # Get context from the original content

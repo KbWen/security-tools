@@ -3,16 +3,30 @@ import os
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import read_file_text
 
 logger = logging.getLogger(__name__)
 
-try:
-    import esprima
-except ImportError:
-    esprima = None
+def _get_esprima():
+    if "esprima" in globals():
+        return globals()["esprima"]
+    try:
+        import esprima as _esp
+        globals()["esprima"] = _esp
+        return _esp
+    except ImportError:
+        globals()["esprima"] = None
+        return None
+
+
+def __getattr__(name):
+    if name == "esprima":
+        return _get_esprima()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class KillSwitchAuditor(BaseScannerPlugin):
+    plugin_name = "killswitch_logic_auditor"
 
     @property
     def name(self) -> str:
@@ -28,8 +42,7 @@ class KillSwitchAuditor(BaseScannerPlugin):
             ext = os.path.splitext(file_path)[1].lower()
             if ext == '.py':
                 try:
-                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
+                    content = read_file_text(file_path)
 
                     # Fast pre-filtering
                     if not any(kw in content for kw in ['while', 'def ', 'AgentExecutor', 'ConversableAgent', 'completions', 'messages', 'invoke', 'predict', 'remove', 'rmtree']):
@@ -42,19 +55,21 @@ class KillSwitchAuditor(BaseScannerPlugin):
 
                 except Exception as e:
                     logger.debug("Failed to scan Python file %s: %s", file_path, e)
-            elif ext in ['.js', '.ts', '.jsx', '.tsx'] and esprima is not None:
+            elif ext in ['.js', '.ts', '.jsx', '.tsx']:
+                esp = _get_esprima()
+                if esp is None:
+                    continue
                 try:
-                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
+                    content = read_file_text(file_path)
 
                     # Fast pre-filtering for JS/TS
                     if not any(kw in content for kw in ['while', 'for', 'function', 'AgentExecutor', 'ConversableAgent', 'completions', 'messages', 'invoke', 'predict', 'unlinkSync', 'rmSync', 'rimraf']):
                         continue
 
                     try:
-                        tree = esprima.parseModule(content, loc=True)
+                        tree = esp.parseModule(content, loc=True)
                     except Exception:
-                        tree = esprima.parseScript(content, loc=True)
+                        tree = esp.parseScript(content, loc=True)
 
                     visitor = JsKillSwitchVisitor(file_path)
                     visitor.walk(tree)
@@ -245,7 +260,10 @@ class KillSwitchVisitor(ast.NodeVisitor):
                         if self._is_limit_condition(body_node.test):
                             has_kill_switch = True
                             break
-                        # Also accept conditional returns/breaks that check for None/sentinel
+                        # Also accept conditional returns/breaks that check for None/sentinel or `if not <var>:`
+                        if isinstance(body_node.test, ast.UnaryOp) and isinstance(body_node.test.op, ast.Not):
+                            has_kill_switch = True
+                            break
                         for comparator in ast.walk(body_node.test):
                             if isinstance(comparator, ast.Constant) and comparator.value is None:
                                 has_kill_switch = True
@@ -356,7 +374,11 @@ class JsKillSwitchVisitor:
     def __init__(self, file_path: str):
         self.file_path = file_path
         self.findings = []
-        self.current_function = None
+        self._func_stack = []
+
+    @property
+    def current_function(self):
+        return self._func_stack[-1] if self._func_stack else None
 
     def _get_line(self, node) -> int:
         loc = getattr(node, 'loc', None)
@@ -377,7 +399,7 @@ class JsKillSwitchVisitor:
         
         is_function = node_type in ['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression', 'MethodDefinition']
         if is_function:
-            self.current_function = node
+            self._func_stack.append(node)
 
         # 1. Infinite loop verification (while(true) or for(;;))
         if node_type in ['WhileStatement', 'DoWhileStatement']:
@@ -439,8 +461,16 @@ class JsKillSwitchVisitor:
         elif node_type == 'CallExpression':
             callee_str = self._resolve_callee(node.callee)
             
-            # Check LLM completions API calls constraints
-            if any(x in callee_str for x in ['completions.create', 'messages.create', 'invoke', 'predict']):
+            # Check LLM completions API calls constraints (scope .invoke/.predict to LLM/agent objects)
+            callee_lower = callee_str.lower()
+            is_js_llm_call = (
+                any(x in callee_lower for x in ('completions.create', 'messages.create'))
+                or (
+                    callee_lower.endswith(('.invoke', '.predict'))
+                    and any(x in callee_lower for x in ('llm', 'model', 'agent', 'chain', 'chat', 'openai', 'anthropic', 'claude', 'gpt', 'bedrock', 'gemini'))
+                )
+            )
+            if is_js_llm_call:
                 has_tokens = False
                 has_timeout = False
                 if node.arguments and len(node.arguments) > 0:
@@ -490,8 +520,8 @@ class JsKillSwitchVisitor:
             elif hasattr(value, 'type'):
                 self.walk(value)
 
-        if is_function:
-            self.current_function = None
+        if is_function and self._func_stack:
+            self._func_stack.pop()
 
     def _resolve_callee(self, callee) -> str:
         if not callee:

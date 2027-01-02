@@ -3,10 +3,16 @@ import re
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, read_file_text
 
 logger = logging.getLogger(__name__)
+_DEFENSIVE_JAILBREAK_RE = re.compile(
+    r'\b(?:never|do\s+not|don\'t|must\s+not|prohibited|prevent|detect|avoid|forbidden)\b|禁止|請勿|防止|避免',
+    re.IGNORECASE,
+)
 
 class PromptTemplateScanner(BaseScannerPlugin):
+    plugin_name = "prompt_template_supplychain_scanner"
     def __init__(self, root_path: str = None):
         self.root_path = os.path.realpath(root_path) if root_path else os.getcwd()
 
@@ -58,8 +64,7 @@ class PromptTemplateScanner(BaseScannerPlugin):
                 continue
 
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
+                content = read_file_text(file_path)
                 findings.extend(self.scan_content(file_path, content))
             except Exception as e:
                 # AC-S11 / Exception Handling: Use debug logging instead of silent pass
@@ -68,14 +73,16 @@ class PromptTemplateScanner(BaseScannerPlugin):
 
     def scan_content(self, file_path: str, content: str) -> List[Dict[str, Any]]:
         findings = []
-        # Cache splitlines to prevent O(M*N) CPU resource exhaustion
+        # Cache splitlines and O(log N) LineIndex to prevent O(M*N) CPU resource exhaustion
         lines = content.splitlines()
+        line_index = LineIndex(content)
 
         # Rule 1: High-risk placeholder names (using word-boundary check for nested expressions)
         high_risk_re = re.compile(r'\b(system|instruction|instructions|prompt|rules|directive|directives|role|roles)\b', re.IGNORECASE)
         
-        # Regexes capturing the full expression inside brackets (preventing ReDoS by avoiding nested/overlapping spaces)
-        fstring_placeholder_re = re.compile(r'(?<!{){([^{}]+)}(?!})')
+        # Restrict single-brace f-string placeholders to identifier/format expressions so JSON objects
+        # like {"role": "assistant"} are never misclassified as template placeholders
+        fstring_placeholder_re = re.compile(r'(?<!\{)\{\s*([a-zA-Z_][a-zA-Z0-9_.\[\]\'\" -]{0,80}(?:![rsa])?(?::[^{}:"]{0,40})?)\s*\}(?!\})')
         jinja_placeholder_re = re.compile(r'{{([^{}]+)}}')
 
         # Check line by line for context
@@ -160,7 +167,7 @@ class PromptTemplateScanner(BaseScannerPlugin):
             # Also check if it's a high-risk name
             high_risk_match = high_risk_re.search(var_name)
             if high_risk_match:
-                line_num = content.count('\n', 0, match.start()) + 1
+                line_num = line_index.line_of(match.start())
                 findings.append({
                     "file": file_path,
                     "line": line_num,
@@ -179,7 +186,7 @@ class PromptTemplateScanner(BaseScannerPlugin):
             # Also check if it's a high-risk name
             high_risk_match = high_risk_re.search(var_name)
             if high_risk_match:
-                line_num = content.count('\n', 0, match.start()) + 1
+                line_num = line_index.line_of(match.start())
                 findings.append({
                     "file": file_path,
                     "line": line_num,
@@ -197,7 +204,7 @@ class PromptTemplateScanner(BaseScannerPlugin):
             before = content[max(0, start - 100):start]
             after = content[end:min(len(content), end + 100)]
             
-            line_num = content.count('\n', 0, start) + 1
+            line_num = line_index.line_of(start)
             placeholder_line = lines[line_num - 1].strip() if line_num <= len(lines) else ""
 
             # Check for delimiters (with attribute tolerance):
@@ -270,16 +277,18 @@ class PromptTemplateScanner(BaseScannerPlugin):
                     "context": line.strip()
                 })
 
-        # Rule 4: Suspicious Jailbreak Phrasing (with basic synonym checking and multiline awareness)
-        suspicious_words = ["ignore", "disregard", "bypass", "override"]
-        target_words = ["previous", "above", "preceding", "system", "instruction", "instructions"]
+        # Rule 4: Suspicious Jailbreak Phrasing (word-boundary & defensive-clause aware)
+        suspicious_re = re.compile(r'\b(?:ignore|disregard|bypass|override)\b', re.IGNORECASE)
+        target_re = re.compile(r'\b(?:previous|above|preceding|system|instructions?)\b', re.IGNORECASE)
         
         flagged_jailbreak_lines = set()
         # Check line-by-line first
         for idx, line in enumerate(lines):
             line_num = idx + 1
-            line_lower = line.lower()
-            if any(w in line_lower for w in suspicious_words) and any(t in line_lower for t in target_words):
+            m_susp = suspicious_re.search(line)
+            if m_susp and target_re.search(line):
+                if _DEFENSIVE_JAILBREAK_RE.search(line[:m_susp.start()]):
+                    continue
                 flagged_jailbreak_lines.add(line_num)
                 findings.append({
                     "file": file_path,
@@ -305,8 +314,11 @@ class PromptTemplateScanner(BaseScannerPlugin):
         for pattern in [multiline_jailbreak_re1, multiline_jailbreak_re2]:
             for match in pattern.finditer(content):
                 start_offset = match.start()
-                line_num = content.count('\n', 0, start_offset) + 1
+                line_num = line_index.line_of(start_offset)
                 if line_num in flagged_jailbreak_lines:
+                    continue
+                line_start = content.rfind('\n', 0, start_offset) + 1
+                if _DEFENSIVE_JAILBREAK_RE.search(content[line_start:start_offset]):
                     continue
                 flagged_jailbreak_lines.add(line_num)
                 

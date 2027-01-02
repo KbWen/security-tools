@@ -58,6 +58,7 @@ def main():
     parent_parser.add_argument("-q", "--quiet", action="store_true", help="Quiet mode: suppress banners and INFO/LOW advisories")
     parent_parser.add_argument("--preset", help="Use a framework-specific scan preset (e.g., next.js, flutter)")
     parent_parser.add_argument("--no-ignore", action="store_true", help="Disable .ghostcheckignore support")
+    parent_parser.add_argument("--no-cache", action="store_true", help="Disable reading and writing the results cache")
     parent_parser.add_argument("--no-color", action="store_true", help="Disable colored output")
     parent_parser.add_argument("--ascii-only", action="store_true", help="Disable Unicode/Emoji output")
     parent_parser.add_argument("--offline", action="store_true", help="Run in offline mode")
@@ -70,8 +71,17 @@ def main():
     parent_parser.add_argument("--timeout", type=int, default=None, help="Network timeout in seconds (default: 10)")
 
     parser = argparse.ArgumentParser(
+        prog="ghostcheck",
         description="GhostCheck: AI-Era Security Scanner",
-        epilog="Addressing the unique risks of AI-assisted development.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Quick Start:\n"
+            "  ghostcheck demo                  Try an instant offline demo on sample AI vulnerabilities\n"
+            "  ghostcheck scan .                Scan the current project for security risks\n"
+            "  ghostcheck scan --staged         Fast pre-commit scan on Git staged files only\n"
+            "  ghostcheck init --hook           Generate ghostcheck.toml and install a Git pre-commit hook\n"
+            "  ghostcheck scan . --offline      Run completely offline (zero network calls)\n"
+        ),
         parents=[parent_parser]
     )
 
@@ -82,6 +92,9 @@ def main():
     scan_parser.add_argument("path", nargs="?", default=".", help="Target path to scan (default: .)")
     scan_parser.add_argument("--staged", action="store_true", help="Only scan files staged in Git")
     scan_parser.add_argument("--diff", help="Only scan files changed since specific Git ref (e.g. HEAD~1)")
+
+    # demo command
+    subparsers.add_parser("demo", parents=[parent_parser], help="Run an instant offline demo scan on bundled vulnerable fixtures")
     
     # version command
     subparsers.add_parser("version", parents=[parent_parser], help="Show version and environment information")
@@ -192,6 +205,68 @@ def main():
         sys.exit(0 if success else 1)
 
 
+    if args.command == "demo":
+        from .scanner import Scanner
+        from .plugin_manager import PluginManager
+
+        demo_dir = os.path.join(os.path.dirname(__file__), "data", "demo_fixtures")
+        if not os.path.isdir(demo_dir):
+            print(f"{get_icon('warn', use_unicode)} Error: Bundled demo fixtures directory not found at '{demo_dir}'.")
+            sys.exit(2)
+
+        pm = PluginManager()
+        pm.load_reporters()
+
+        is_quiet = getattr(args, "quiet", False)
+        if not is_quiet and args.format == "console" and not args.output:
+            print(f"{get_icon('info', use_unicode)} Running GhostCheck v{__version__} Demo (offline scan on bundled sample vulnerabilities)...")
+
+        demo_scanner = Scanner(
+            demo_dir,
+            ignore_enabled=False,
+            offline=True,
+            config={"offline": True, "severity_threshold": "INFO"},
+            load_baseline=False,
+            use_cache=False,
+        )
+        demo_findings = demo_scanner.scan()
+        grade, score_val = demo_scanner.scoring_engine.calculate_score(demo_findings)
+
+        reporter_cls = pm.get_reporter(args.format) or pm.get_reporter("console")
+        try:
+            reporter = reporter_cls(
+                use_color=not args.no_color and not args.output,
+                use_unicode=use_unicode,
+                compact=getattr(args, "compact", False),
+                quiet=is_quiet,
+            )
+        except TypeError:
+            try:
+                reporter = reporter_cls(use_color=not args.no_color and not args.output, use_unicode=use_unicode)
+            except TypeError:
+                reporter = reporter_cls()
+
+        output_file = None
+        if args.output:
+            try:
+                output_file = open(args.output, "w", encoding="utf-8")
+            except IOError as e:
+                print(f"Error: Could not open output file {args.output}: {str(e)}")
+                sys.exit(2)
+        try:
+            report_kwargs = {"grade": grade, "score_val": score_val, "quiet": is_quiet}
+            if args.output:
+                report_kwargs["output_path"] = args.output
+            reporter.report(demo_findings, stream=output_file, **report_kwargs)
+            footer_stream = output_file if output_file else sys.stdout
+            if not is_quiet and args.format == "console" and not getattr(args, "compact", False):
+                print(f"{get_icon('stats', use_unicode)} Demo Grade: {grade} ({score_val}/100) | Findings: {len(demo_findings)} across {demo_scanner.files_scanned} sample files ({demo_scanner.scan_duration_s:.2f}s)", file=footer_stream)
+                print(f"{get_icon('tip', use_unicode)} Ready for your project? Run: ghostcheck scan .   or   ghostcheck init --hook", file=footer_stream)
+        finally:
+            if output_file:
+                output_file.close()
+        sys.exit(0)
+
     if args.command == "baseline" and not getattr(args, "baseline_cmd", None):
         baseline_parser.print_help()
         sys.exit(2)
@@ -288,9 +363,9 @@ def main():
     from .scanner import Scanner
     from .plugin_manager import PluginManager
     
-    # Initialize plugin manager
+    # Load reporters only here; Scanner loads scanner plugins without duplicating discovery
     pm = PluginManager()
-    pm.load_builtins()
+    pm.load_reporters()
 
     # Initialize scanner (never pre-load existing baseline when creating a new baseline)
     is_baseline_create = (args.command == "baseline" and args.baseline_cmd == "create")
@@ -300,7 +375,8 @@ def main():
         offline=config.get("offline", False),
         config=config,
         baseline_path=None if is_baseline_create else args.baseline,
-        load_baseline=not is_baseline_create
+        load_baseline=not is_baseline_create,
+        use_cache=not getattr(args, "no_cache", False),
     )
     
     try:
@@ -375,44 +451,82 @@ def main():
                 sys.exit(2)
         
         try:
+            files_scanned_val = getattr(scanner, 'files_scanned', None)
+            files_ignored_val = getattr(scanner, 'files_ignored', 0)
+            scan_dur_val = getattr(scanner, 'scan_duration_s', 0.0)
+            cache_hits_val = getattr(scanner, 'cache_hits', 0)
+            if not isinstance(files_scanned_val, int):
+                files_scanned_val = None
+            if not isinstance(files_ignored_val, int):
+                files_ignored_val = 0
+            if not isinstance(scan_dur_val, (int, float)):
+                scan_dur_val = 0.0
+            if not isinstance(cache_hits_val, int):
+                cache_hits_val = 0
+
             report_kwargs = {
                 "grade": grade,
                 "score_val": score_val,
                 "quiet": getattr(args, 'quiet', False),
+                "files_scanned": files_scanned_val if args.command == "scan" else None,
+                "files_ignored": files_ignored_val if args.command == "scan" else 0,
             }
             if args.output:
                 report_kwargs["output_path"] = args.output
             reporter.report(findings, stream=output_file, **report_kwargs)
             
             footer_stream = output_file if output_file else sys.stdout
+            # Pre-compute fail verdict so human & CI operators see the exact exit judgment
+            fail_severity_order = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1}
+            fail_on_name = (args.fail_on or "HIGH").upper()
+            fail_threshold = fail_severity_order.get(fail_on_name, 4)
+            exceeds_fail_on = any(
+                fail_severity_order.get((fnd.get('severity') or "INFO").upper(), 1) >= fail_threshold
+                for fnd in findings
+            )
+            should_fail = bool(findings and not args.soft_fail and exceeds_fail_on)
+
+            # Warn explicitly if 0 files were scanned because everything was ignored
+            if (
+                not getattr(args, 'quiet', False)
+                and args.format == "console"
+                and args.command == "scan"
+                and files_scanned_val == 0
+                and files_ignored_val > 0
+            ):
+                print(
+                    f"{get_icon('warn', use_unicode)} Warning: 0 files scanned ({files_ignored_val} ignored by .ghostcheckignore / exclude_patterns). Use --no-ignore to scan ignored paths.",
+                    file=footer_stream
+                )
+
             # If console and we have cache hits
-            if not getattr(args, 'quiet', False) and args.format == "console" and hasattr(scanner, 'cache_hits') and scanner.cache_hits > 0:
-                print(f"  ({scanner.cache_hits} files loaded from cache)", file=footer_stream)
+            if not getattr(args, 'quiet', False) and args.format == "console" and cache_hits_val > 0:
+                print(f"  ({cache_hits_val} files loaded from cache)", file=footer_stream)
             
             # Summary footer for console (skip extra footer in compact or quiet mode as report handles it)
             if not getattr(args, 'quiet', False) and args.format == "console" and not getattr(args, 'compact', False):
-                # Assuming ConsoleReporter has _color, otherwise just print
                 color_func = getattr(reporter, '_color', lambda text, sev: text)
+                mode_parts = ["offline" if config.get("offline", False) else "online"]
+                if getattr(scanner, 'active_preset', None) and isinstance(scanner.active_preset, dict):
+                    mode_parts.append(f"preset: {scanner.active_preset.get('name', 'generic')}")
+                if (files_scanned_val is not None and files_scanned_val > 0) or scan_dur_val > 0:
+                    print(
+                        f"  Scanned {files_scanned_val or 0} files in {scan_dur_val:.2f}s ({', '.join(mode_parts)})",
+                        file=footer_stream
+                    )
                 print(f"\n{get_icon('stats', use_unicode)} {color_func('Project Security Grade:', 'INFO')} {grade} ({score_val}/100)", file=footer_stream)
                 print(f"{get_icon('info', use_unicode)} Total findings: {len(findings)}", file=footer_stream)
+                if should_fail:
+                    print(f"{get_icon('warn', use_unicode)} Verdict: {color_func(f'FAIL (findings >= --fail-on {fail_on_name})', 'CRITICAL')}", file=footer_stream)
+                elif exceeds_fail_on and args.soft_fail:
+                    print(f"{get_icon('info', use_unicode)} Verdict: {color_func('PASS (soft-fail enabled)', 'MEDIUM')}", file=footer_stream)
+                else:
+                    print(f"{get_icon('ok', use_unicode)} Verdict: {color_func(f'PASS (no findings >= --fail-on {fail_on_name})', 'INFO')}", file=footer_stream)
                 if len(findings) > 15 and (args.fail_on in ("MEDIUM", "INFO", "LOW")):
                     print(f"{get_icon('tip', use_unicode)} Tip: For CI pipelines, use --fail-on HIGH to focus on actionable security risks.", file=footer_stream)
 
-            if findings and not args.soft_fail:
-                # Severity order mapping
-                severity_order = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1}
-                fail_threshold = severity_order.get((args.fail_on or "HIGH").upper(), 4)
-                
-                # Check if any finding meets or exceeds the fail-on threshold
-                should_fail = False
-                for fnd in findings:
-                    fnd_sev = (fnd.get('severity') or "INFO").upper()
-                    if severity_order.get(fnd_sev, 1) >= fail_threshold:
-                        should_fail = True
-                        break
-                
-                if should_fail:
-                    sys.exit(1)
+            if should_fail:
+                sys.exit(1)
             sys.exit(0)
         finally:
             if output_file:

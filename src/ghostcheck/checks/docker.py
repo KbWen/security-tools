@@ -2,10 +2,12 @@ import re
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, read_file_text
 
 logger = logging.getLogger(__name__)
 
 class DockerRiskChecker(BaseScannerPlugin):
+    plugin_name = "docker_scanner"
     def __init__(self):
         self.risks = [
             {
@@ -16,7 +18,7 @@ class DockerRiskChecker(BaseScannerPlugin):
             },
             {
                 "name": "Root User Execution",
-                "pattern": r"(?im)^USER\s+['\"]?(root|0)['\"]?",
+                "pattern": r"(?im)^\s*user\s*:\s*['\"]?(root|0)(?::[^\s'\"]+)?['\"]?(?:\s+#.*|\s*)$",
                 "severity": "MEDIUM",
                 "message": "Running containers as root is a security risk."
             },
@@ -44,15 +46,22 @@ class DockerRiskChecker(BaseScannerPlugin):
 
     def scan(self, files: List[str], config: Any) -> List[Dict]:
         findings = []
+        compose_re = re.compile(r'^(?:docker-)?compose(?:\.[^.]+)?\.ya?ml$', re.IGNORECASE)
         for file_path in files:
             filename = file_path.replace('\\', '/').split('/')[-1]
-            if "Dockerfile" in filename or "docker-compose" in filename:
+            fname_lower = filename.lower()
+            is_dockerfile = (
+                fname_lower == "dockerfile"
+                or fname_lower.startswith("dockerfile.")
+                or fname_lower.endswith(".dockerfile")
+            )
+            is_compose = bool(compose_re.match(fname_lower))
+            if is_dockerfile or is_compose:
                 try:
-                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
-                    if "Dockerfile" in filename:
+                    content = read_file_text(file_path)
+                    if is_dockerfile:
                         findings.extend(self.check_dockerfile(content, file_path))
-                    elif "docker-compose" in filename:
+                    elif is_compose:
                         findings.extend(self.scan_file(file_path, content))
                 except Exception as e:
                     logger.debug("Failed to scan %s: %s", file_path, e)
@@ -124,11 +133,29 @@ class DockerRiskChecker(BaseScannerPlugin):
         return instructions
 
     def check_dockerfile(self, content, file_path="Dockerfile"):
-        """Specifically scan Dockerfile content for best practices."""
+        """Specifically scan Dockerfile content for best practices (multi-stage aware)."""
         findings = []
-        
-        # Check for missing USER instruction anywhere
-        if not re.search(r"(?im)^\s*USER\s+", content):
+        instructions = self._parse_logical_instructions(content)
+
+        # Split logical instructions into FROM build stages so builder-stage USER root
+        # followed by final-stage USER appuser does not false-positive
+        stages = [[]]
+        for start_line, instr_text in instructions:
+            if re.match(r"(?i)^FROM\s+", instr_text):
+                if stages[-1]:
+                    stages.append([])
+            stages[-1].append((start_line, instr_text))
+
+        final_stage = stages[-1] if stages else []
+        final_stage_users = []
+        user_re = re.compile(r"(?i)^USER\s+([^\s#]+)")
+        for start_line, instr_text in final_stage:
+            m_user = user_re.match(instr_text)
+            if m_user:
+                user_val = m_user.group(1).strip("'\"")
+                final_stage_users.append((start_line, user_val))
+
+        if not final_stage_users:
             findings.append({
                 "file": file_path,
                 "line": 1,
@@ -137,36 +164,36 @@ class DockerRiskChecker(BaseScannerPlugin):
                 "message": "Dockerfile should specify a non-root USER.",
                 "suggestion": "Add 'USER <username>' to your Dockerfile to avoid running as root."
             })
-        
-        # Check for USER root
-        for match in re.finditer(r"(?im)^\s*USER\s+['\"]?(root|0)['\"]?\s*$", content):
-            start_offset = match.start()
-            line_idx = content.count('\n', 0, start_offset)
-            findings.append({
-                "file": file_path,
-                "line": line_idx + 1,
-                "rule_name": "Root User Execution",
-                "severity": "HIGH",
-                "message": "Specify a non-root user for better security.",
-                "suggestion": "Create a dedicated user and use 'USER <name>' instead of root."
-            })
+        else:
+            last_user_line, last_user_val = final_stage_users[-1]
+            primary_user = last_user_val.split(":", 1)[0].lower()
+            if primary_user in ("root", "0"):
+                findings.append({
+                    "file": file_path,
+                    "line": last_user_line,
+                    "rule_name": "Root User Execution",
+                    "severity": "HIGH",
+                    "message": "Specify a non-root user for better security.",
+                    "suggestion": "Create a dedicated user and use 'USER <name>' instead of root."
+                })
 
-        # Check for latest tag in FROM
-        for match in re.finditer(r"(?im)^\s*FROM\s+.*:latest", content):
-            start_offset = match.start()
-            line_idx = content.count('\n', 0, start_offset)
-            findings.append({
-                "file": file_path,
-                "line": line_idx + 1,
-                "rule_name": "Latest Tag Usage",
-                "severity": "MEDIUM",
-                "message": "Using 'latest' tag in FROM is risky.",
-                "suggestion": "Pin your base image to a specific version or digest (e.g., node:20-alpine)."
-            })
+        # Check for latest tag in FROM (ignore inline comments)
+        for start_line, instr_text in instructions:
+            if re.match(r"(?i)^FROM\s+", instr_text):
+                from_no_comment = instr_text.split("#", 1)[0]
+                if ":latest" in from_no_comment.lower():
+                    findings.append({
+                        "file": file_path,
+                        "line": start_line,
+                        "rule_name": "Latest Tag Usage",
+                        "severity": "MEDIUM",
+                        "message": "Using 'latest' tag in FROM is risky.",
+                        "suggestion": "Pin your base image to a specific version or digest (e.g., node:20-alpine)."
+                    })
             
         # Check for secrets in ENV using logical-instruction continuation parsing (no re.DOTALL)
         env_secret_re = re.compile(r"(?i)(?:^|\s)[A-Za-z0-9_.-]*(?:PASSWORD|SECRET|KEY|TOKEN)\s*=")
-        for start_line, instr_text in self._parse_logical_instructions(content):
+        for start_line, instr_text in instructions:
             m_env = re.match(r"(?i)^ENV\s+(.+)$", instr_text)
             if not m_env:
                 continue
@@ -187,8 +214,12 @@ class DockerRiskChecker(BaseScannerPlugin):
         findings = []
         lines = content.splitlines()
         for i, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            code_part = line.split("#", 1)[0]
             for risk in self.risks:
-                if re.search(risk['pattern'], line):
+                if re.search(risk['pattern'], code_part):
                     findings.append({
                         "file": file_path,
                         "line": i + 1,

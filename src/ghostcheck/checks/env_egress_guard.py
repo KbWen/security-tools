@@ -6,6 +6,7 @@ import re
 from typing import Any, Dict, List, Optional, Set
 
 from ..interfaces import BaseScannerPlugin
+from ..utils import read_file_text
 
 logger = logging.getLogger(__name__)
 
@@ -378,6 +379,7 @@ class EnvEgressGuard(BaseScannerPlugin):
     Detects ambient LLM/API secret leakage into agent subprocesses and unrestricted
     network egress in agent containers.
     """
+    plugin_name = "env_egress_guard"
 
     supports_binary: bool = False
 
@@ -410,8 +412,7 @@ class EnvEgressGuard(BaseScannerPlugin):
                     continue
 
                 try:
-                    with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                        content = f.read()
+                    content = read_file_text(file_path)
                 except Exception as e:
                     logger.debug(f"Failed to read file {file_path}: {e}")
                     continue

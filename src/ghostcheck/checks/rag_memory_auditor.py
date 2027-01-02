@@ -95,7 +95,7 @@ def _is_rule_suppressed(line: str, rule_id: str, allow_bare: bool) -> bool:
 VECTOR_DB_IDENTIFIERS = (
     "chromadb",
     "PersistentClient",
-    "HttpClient",
+    "chromadb.HttpClient",
     "pinecone",
     "Pinecone",
     "qdrant",
@@ -146,6 +146,7 @@ class RagMemoryAuditor(BaseScannerPlugin):
     Audits RAG corpora, persistent agent memory files, and Vector DB metadata
     ingestion for indirect, encoded prompt injections and poisonings.
     """
+    plugin_name = "rag_memory_auditor"
 
     supports_binary: bool = False
 
@@ -245,14 +246,28 @@ class RagMemoryAuditor(BaseScannerPlugin):
         if content is None:
             return []
 
-        # Truncate lines > 10,000 chars for safety
+        # Bound lines safely: allow bounded chunked scanning up to 100 KB on .jsonl lines
+        # so attackers cannot hide payloads past char 10,000 in RAG corpora
         raw_lines = content.splitlines()
+        is_jsonl = file_path.lower().endswith(".jsonl")
         lines = [line[:10000] for line in raw_lines]
 
         findings: List[Dict[str, Any]] = []
 
         if is_rag_mem:
-            findings.extend(self._scan_rag_memory(file_path, lines))
+            if is_jsonl:
+                expanded_lines = []
+                for idx, raw_line in enumerate(raw_lines):
+                    if len(raw_line) <= 10000:
+                        expanded_lines.append((idx + 1, raw_line))
+                    else:
+                        capped = raw_line[:100000]
+                        step = 9500
+                        for offset in range(0, len(capped), step):
+                            expanded_lines.append((idx + 1, capped[offset : offset + 10000]))
+                findings.extend(self._scan_rag_memory_numbered(file_path, expanded_lines))
+            else:
+                findings.extend(self._scan_rag_memory(file_path, lines))
 
         if is_vdb:
             if any(ident in content for ident in VECTOR_DB_IDENTIFIERS):
@@ -263,13 +278,19 @@ class RagMemoryAuditor(BaseScannerPlugin):
     def _scan_rag_memory(
         self, file_path: str, lines: List[str]
     ) -> List[Dict[str, Any]]:
+        return self._scan_rag_memory_numbered(
+            file_path, [(idx + 1, line) for idx, line in enumerate(lines)]
+        )
+
+    def _scan_rag_memory_numbered(
+        self, file_path: str, numbered_lines: List[Any]
+    ) -> List[Dict[str, Any]]:
         findings: List[Dict[str, Any]] = []
+        emitted_by_line: Dict[int, Set[str]] = {}
 
-        for idx, line in enumerate(lines):
-            line_num = idx + 1
-
+        for line_num, line in numbered_lines:
             line_lower = line.lower()
-            emitted_rules: Set[str] = set()
+            emitted_rules = emitted_by_line.setdefault(line_num, set())
 
             # Rule 1a: Encoded Payload Detection (CRITICAL)
             # 1a-1: Base64 candidates

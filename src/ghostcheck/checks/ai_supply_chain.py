@@ -5,6 +5,7 @@ import re
 from typing import Any, Dict, List
 from urllib.parse import urlparse
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, read_file_text
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,7 @@ def _extract_primary_runner_package(args: List[str]) -> str:
 
 
 class AISupplyChainScanner(BaseScannerPlugin):
+    plugin_name = "aisupplychainscanner"
 
     @property
     def name(self) -> str:
@@ -108,12 +110,16 @@ class AISupplyChainScanner(BaseScannerPlugin):
     def scan(self, files: List[str], config: Any) -> List[Dict]:
         findings = []
         for file_path in files:
+            fname = os.path.basename(file_path).lower()
+            if not (
+                fname.endswith(('.json', '.yaml', '.yml', '.toml', '.txt', '.sh', '.bash', '.ps1', '.md', '.py', '.js', '.ts'))
+                or 'modelfile' in fname
+                or 'dockerfile' in fname
+            ):
+                continue
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
-
+                content = read_file_text(file_path)
                 findings.extend(self.scan_file(file_path, content))
-
             except Exception as e:
                 logger.debug("Failed to scan %s: %s", file_path, e)
         return findings
@@ -212,12 +218,13 @@ class AISupplyChainScanner(BaseScannerPlugin):
 
         # Fallback for malformed / partial MCP JSON snippets (supports single-line & multiline)
         args_block_re = re.compile(r'"args"\s*:\s*\[([^\]]*)\]', re.DOTALL)
+        line_index = LineIndex(content)
         for m in args_block_re.finditer(content):
             tokens = re.findall(r'"([^"]+)"', m.group(1))
             pkg = _extract_primary_runner_package(tokens)
             if pkg and (pkg.startswith("@") or "npx" in content[:m.start() + 50].lower()):
                 if not _is_pinned_package_spec(pkg):
-                    line_no = content[:m.start()].count("\n") + 1
+                    line_no = line_index.line_of(m.start())
                     findings.append({
                         "file": file_path,
                         "line": line_no,

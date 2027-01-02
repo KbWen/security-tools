@@ -4,7 +4,10 @@ from typing import List, Dict, Any
 class BaseScannerPlugin(abc.ABC):
     """
     Base interface for all GhostCheck scanner plugins.
+    Subclasses may declare a static `plugin_name` class attribute so
+    PluginManager can register them without discovery-time instantiation.
     """
+    plugin_name: str = ""
     
     @property
     @abc.abstractmethod
@@ -36,7 +39,10 @@ class BaseScannerPlugin(abc.ABC):
 class BaseReporterPlugin(abc.ABC):
     """
     Base interface for all GhostCheck reporter plugins.
+    Subclasses may declare a static `plugin_name` class attribute so
+    PluginManager can register them without discovery-time instantiation.
     """
+    plugin_name: str = ""
     
     @property
     @abc.abstractmethod

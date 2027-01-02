@@ -5,6 +5,7 @@ from ..interfaces import BaseReporterPlugin
 from .. import __version__
 
 class SarifReporter(BaseReporterPlugin):
+    plugin_name = "sarif"
     @property
     def name(self) -> str:
         return "sarif"

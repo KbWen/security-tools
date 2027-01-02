@@ -3,15 +3,48 @@ import os
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import read_file_text
 
 logger = logging.getLogger(__name__)
 
-try:
-    import esprima
-except ImportError:
-    esprima = None
+_AGENT_BASENAME_MARKERS = (
+    "agent", "mcp", "llm", "prompt", "assistant", "copilot",
+    "crew", "swarm", "autogen", "langchain", "llamaindex",
+)
+_AGENT_CONTENT_MARKERS = (
+    "openai", "anthropic", "langchain", "llamaindex", "llama_index",
+    "fastmcp", "modelcontextprotocol", "crewai", "autogen",
+    "AgentExecutor", "ConversableAgent", "@mcp.", "@tool", "mcp_tool",
+    "agent_tool", "system_prompt", "execute_agent",
+)
+
+
+def _has_agent_context(file_path: str, content: str) -> bool:
+    basename = os.path.basename(file_path.replace("\\", "/")).lower()
+    if any(m in basename for m in _AGENT_BASENAME_MARKERS):
+        return True
+    content_lower = content.lower()
+    return any(m.lower() in content_lower for m in _AGENT_CONTENT_MARKERS)
+
+def _get_esprima():
+    if "esprima" in globals():
+        return globals()["esprima"]
+    try:
+        import esprima as _esp
+        globals()["esprima"] = _esp
+        return _esp
+    except ImportError:
+        globals()["esprima"] = None
+        return None
+
+
+def __getattr__(name):
+    if name == "esprima":
+        return _get_esprima()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 class LethalTrifectaDetector(BaseScannerPlugin):
+    plugin_name = "lethal_trifecta_logic_detector"
 
     @property
     def name(self) -> str:
@@ -27,8 +60,7 @@ class LethalTrifectaDetector(BaseScannerPlugin):
             ext = os.path.splitext(file_path)[1].lower()
             if ext == '.py':
                 try:
-                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
+                    content = read_file_text(file_path)
 
                     # Fast pre-filtering: check if file has any core capability indicators
                     prefilter_keywords = [
@@ -43,16 +75,18 @@ class LethalTrifectaDetector(BaseScannerPlugin):
                         continue
 
                     tree = ast.parse(content, filename=file_path)
-                    visitor = TrifectaVisitor(file_path)
+                    visitor = TrifectaVisitor(file_path, is_agent_context=_has_agent_context(file_path, content))
                     visitor.visit(tree)
                     findings.extend(visitor.findings)
 
                 except Exception as e:
                     logger.debug("Failed to scan Python file %s: %s", file_path, e)
-            elif ext in ['.js', '.ts', '.jsx', '.tsx'] and esprima is not None:
+            elif ext in ['.js', '.ts', '.jsx', '.tsx']:
+                esp = _get_esprima()
+                if esp is None:
+                    continue
                 try:
-                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
+                    content = read_file_text(file_path)
 
                     # Fast pre-filtering for JS/TS
                     prefilter_keywords = [
@@ -64,11 +98,11 @@ class LethalTrifectaDetector(BaseScannerPlugin):
                         continue
 
                     try:
-                        tree = esprima.parseModule(content, loc=True)
+                        tree = esp.parseModule(content, loc=True)
                     except Exception:
-                        tree = esprima.parseScript(content, loc=True)
+                        tree = esp.parseScript(content, loc=True)
 
-                    visitor = JsTrifectaVisitor(file_path)
+                    visitor = JsTrifectaVisitor(file_path, is_agent_context=_has_agent_context(file_path, content))
                     visitor.walk(tree)
                     
                     # Evaluate global scope
@@ -84,8 +118,9 @@ class LethalTrifectaDetector(BaseScannerPlugin):
 
 
 class TrifectaVisitor(ast.NodeVisitor):
-    def __init__(self, file_path: str):
+    def __init__(self, file_path: str, is_agent_context: bool = True):
         self.file_path = file_path
+        self.is_agent_context = is_agent_context
         self.findings = []
         
         # Import alias mapping
@@ -164,8 +199,11 @@ class TrifectaVisitor(ast.NodeVisitor):
                 if any(x in dec_lower for x in ['route', 'get', 'post', 'put', 'delete', 'patch', 'webhook']):
                     self.add_capability("untrusted_input", node.lineno, f"Endpoint decorator @{dec_name}")
                     is_decorated = True
-                # Check for tool
-                if any(x in dec_lower for x in ['tool', 'mcp_tool', 'agent_tool', 'mcp.tool', 'm.tool']):
+                # Check for tool (exact/suffix match so @functools.lru_cache / @functools.wraps do not false-positive)
+                if (
+                    dec_lower in ('tool', 'mcp_tool', 'agent_tool')
+                    or dec_lower.endswith(('.tool', '.mcp_tool', '.agent_tool'))
+                ):
                     self.add_capability("command_exec", node.lineno, f"Tool decorator @{dec_name}")
                     is_decorated = True
 
@@ -331,8 +369,8 @@ class TrifectaVisitor(ast.NodeVisitor):
                     "message": f"Elevated attack surface in {scope['name']}. Two core agent capabilities are present in the same scope.",
                     "suggestion": "Ensure the agent's privilege is restricted and access boundaries are audited."
                 })
-        elif total_caps == 1:
-            # Capability Registered (INFO)
+        elif total_caps == 1 and self.is_agent_context:
+            # Capability Registered (INFO) - gated to AI/agent context to prevent non-AI repo spam
             selected_item = (private_items or input_items or exec_items)[0]
             current_lines = {selected_item[0]}
             if not any(current_lines.issubset(existing) for existing in self.reported_combinations):
@@ -361,8 +399,9 @@ class TrifectaVisitor(ast.NodeVisitor):
 
 
 class JsTrifectaVisitor:
-    def __init__(self, file_path: str):
+    def __init__(self, file_path: str, is_agent_context: bool = True):
         self.file_path = file_path
+        self.is_agent_context = is_agent_context
         self.findings = []
         self.scopes = []
         self.push_scope("global")
@@ -427,7 +466,7 @@ class JsTrifectaVisitor:
                     "message": f"Elevated attack surface in {scope['name']}. Two core agent capabilities are present in the same scope.",
                     "suggestion": "Ensure the agent's privilege is restricted and access boundaries are audited."
                 })
-        elif total_caps == 1:
+        elif total_caps == 1 and self.is_agent_context:
             selected_item = (private_items or input_items or exec_items)[0]
             current_lines = {selected_item[0]}
             if not any(current_lines.issubset(existing) for existing in self.reported_combinations):

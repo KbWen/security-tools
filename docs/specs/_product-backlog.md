@@ -54,6 +54,7 @@ GhostCheck 的核心差異化：**不只是另一個 SAST 工具，而是第一�
 | v1.3.3 | Security Hardening, Zero-Leak Secret Stripping, Report XSS/SARIF Compliance & Core Isolation | ✅ |
 | v1.3.4 | Wave 2 Audit Remediation: SilentInstaller Hardening, O(N) Regex Rewrites & Multimodal/DataExfil Precision | ✅ |
 | v1.3.5 | Epic 11 Closure & Full-Codebase Audit Remediation (Config/Cache/SeverityEngine, Zero-Leak IaC/CI, OWASP LLM09, Core & AI Checker Security Hardening) | ✅ |
+| v1.4.0 | Instant Onboarding (`ghostcheck demo`, `--no-cache`, Clear Verdicts), Engine Speedup & Epic 12 Precision Hardening (E12-F1–E12-F5) | ✅ |
 
 ---
 
@@ -213,17 +214,17 @@ GhostCheck 的核心差異化：**不只是另一個 SAST 工具，而是第一�
 
 ---
 
-### 🏷️ Epic 12: v1.4.0+ Architectural & Deep Checker Hardening (2026-12-24 審查紀錄)
+### 🏷️ Epic 12: v1.4.0 Architectural & Deep Checker Hardening (已於 v1.4.0 完成)
 
-> **來源**: 2026-12-24 `v1.3.4` 全專案深度審查。高衝擊安全繞過、明文外洩、快取／嚴重度損壞與 Epic 11 剩餘項目已於 `v1.3.5` 立即修復；以下屬於跨介面架構重構或次要檢查器深層改善項目，正式登錄於此追蹤。
+> **來源**: 2026-12-24 `v1.3.4` 全專案深度審查與 2027-01-02 可用性／精準度／效能全面審查，已於 `v1.4.0` 完成落地（僅原生 C 擴充 `tree-sitter` 評估保留為未來選配以維持極簡純 Python 安裝體驗）。
 
 | # | Feature / Improvement | 優先 | 目標版本 | 狀態 | 說明 |
 |---|---|---|---|---|---|
-| E12-F1 | **Plugin 預讀內容傳遞架構與 O(log N) 行號映射** | P1 | v1.4.0 | 🟢 | 重構 `BaseScannerPlugin` 介面讓 `Scanner` 直接傳入預讀且經 AC-S8 10,000 字元截斷之 `content`，消除 31 個內建檢查器重複磁碟讀取並還原完整單行 ReDoS 防護；並以共用 `bisect` O(log N) 行號查找器取代 12+ 檢查器中的 `content.count('\n', 0, offset)` O(K*N) 迴圈。 |
-| E12-F2 | **Per-Project LRU 快取與靜態 Plugin 元資料註冊** | P1 | v1.4.0 | 🟢 | 將單一全域 `~/.ghostcheck/cache/results_cache.json` 改為依專案隔離且具容量上限之快取，消除跨 repo 切換時快取互相清空與無限膨脹；將 `PluginManager` 改用靜態類別屬性註冊（消除探索期實例化副作用與 3x 重複初始化），並為 `PluginLoader` 補齊 `inspect.isabstract` 與單檔多類別支援、清理 `scanner.py` 未使用 import。 |
-| E12-F3 | **現代 TS/JSX 解析器升級與 AI 語境閘道** | P1 | v1.4.0 | 🟢 | 將 `esprima` (ES2017) 升級或搭配支援 TypeScript/JSX 的解析器（如 tree-sitter）覆蓋 `KillSwitchAuditor`/`LethalTrifectaDetector`/`JsAstSecretChecker`；為 `KillSwitchAuditor` 與 `LethalTrifectaDetector` 導入 AI/Agent 語境閘道降低純傳統專案噪音；強化 `RagMemoryAuditor` 跨行污點追蹤與 >10KB 單行 JSONL 語料掃描；重構 `PromptTemplateScanner` 為語法感知占位符解析。 |
-| E12-F4 | **次要檢查器深層打磨** | P2 | v1.4.0 | 🟢 | `APILinter`/`LogicAuditor` 字串感知註解剝除（防 `https://` 吃掉同行程式碼）與 `==?`/`\b` 精準化；`DockerRiskChecker` 多階段 `USER` 與 `compose.yml` `user: root`；`MobileConfigAuditor` XML 註解剝除與精確檔名比對；`TamperAuditor` 副檔名過濾、突破前 20 行限制與 `\brem\b`；`EntropyScanner` `;base64,` 與 `endswith` 清理；`HallucinationChecker` 串接 `Cargo.toml` 與 `VulnScanner` OSV CVSS 嚴重度映射；`ShadowAIDetector` JSONC/行號偏移；`DataExfiltrationDetector` 死碼清理與 CFG 驗證；`MultimodalPolyglotScanner` >2MB 串流尾端檢查與 UTF-16 EXIF 解碼；`JsAstSecretChecker` template expression 與 `.json` fallback 清理。 |
-| E12-F5 | **CI 跨平台矩陣與開發工具鏈對齊** | P2 | v1.4.0 | 🟢 | 於 `.github/workflows/ci.yml` 補齊 Windows 與 Python 3.14 測試矩陣；於 `pyproject.toml` dev extras 對齊 `Makefile` 的 `flake8`/`mypy` 依賴；評估 `init --ci gitlab` 輸出相容 GitLab SAST v15 schema 報告格式。 |
+| E12-F1 | **Plugin 預讀內容傳遞架構與 O(log N) 行號映射** | P1 | v1.4.0 | ✅ | 建立 `src/ghostcheck/utils.py`（`LineIndex`、`file_content_context`、`read_file_text`、`strip_comments_preserving_strings`），全面接入 30+ 文字檢查器消除重複磁碟 I/O 並還原 AC-S8 10,000 字元截斷防禦，以 O(log L) `bisect_left` 取代 O(N×M) 行號計數。 |
+| E12-F2 | **Per-Project LRU 快取與靜態 Plugin 元資料註冊** | P1 | v1.4.0 | ✅ | 將結果快取改為 `~/.ghostcheck/cache/projects/<hash>.json` 跨專案隔離與 `MAX_CACHE_ENTRIES = 2000` LRU 上限；`PluginManager` 改用靜態 `plugin_name` 與 `load_scanners()`/`load_reporters()` 分流；`PluginLoader` 補齊 `inspect.isabstract` 與單檔多插件；清理 `scanner.py` 未使用 import 並導入 `esprima`/`requests` PEP 562 延遲載入。 |
+| E12-F3 | **AI 語境閘道、RAG 長行掃描與 Prompt 模板精準化** | P1 | v1.4.0 | ✅ | 導入 `LethalTrifectaDetector` 非 AI 檔案 INFO 閘道、`KillSwitchAuditor` 串流哨兵與 JS 非 LLM `.invoke` 過濾、`RagMemoryAuditor` 限定 `chromadb.HttpClient` 與 >10KB `.jsonl` 分段掃描、`PromptTemplateScanner` 排除 JSON `{"role": ...}` 誤報與防禦性越獄語句（`tree-sitter` 選配解析器保留至未來版本以維持純 Python 輕量依賴）。 |
+| E12-F4 | **次要檢查器深層打磨** | P2 | v1.4.0 | ✅ | 完成 `APILinter`/`LogicAuditor` 字串感知註解剝除與 `\b` 精準化、`DockerRiskChecker` 多階段最終 `USER` 與 `compose.yml` `user: root`、`MobileConfigAuditor` XML 註解剝除與精確檔名、`TamperAuditor` 壓縮檔/文件豁免與 `\brem\b`、`EntropyScanner` `go.sum` 與 `endswith`、`HallucinationChecker` `Cargo.toml` 串接、`VulnScanner` OSV CVSS 動態嚴重度與行號、`ShadowAIDetector` `google.cloud`/JSONC/偏移修復、`DataExfiltrationDetector` `@functools.lru_cache`/`box-shadow.css` 修復、`MultimodalPolyglotScanner` `opacity="0.5"`/>2MB 尾端/UTF-16 EXIF、`JsAstSecretChecker` 預編譯/template expression/跳過 `.json`、`AgencyAuditor` CI `sudo` 範圍限定。 |
+| E12-F5 | **CI 跨平台矩陣與開發者上手體驗升級** | P2 | v1.4.0 | ✅ | 於 `.github/workflows/ci.yml` 擴充 `windows-latest` 與 Python `3.14` 測試矩陣；新增 `ghostcheck demo`、`--no-cache`、0 檔掃描警示與明確 `PASS`/`FAIL` Verdict，並同步更新中英文 README 一鍵 `uvx`/`pipx` 快速上手指南。 |
 
 ---
 
@@ -334,3 +335,4 @@ GhostCheck 的核心差異化：**不只是另一個 SAST 工具，而是第一�
 | 2026-11-26 | 完成 v1.3.3 第一波安全強化與核心審計修復 (全管線剝除 `_raw_value` 根治 JSON/Baseline/Cache 明文外洩、GPA-06 與 AST/Cache 命中遮罩加固、`HTMLReporter` XSS 跳脫與 `SarifReporter` `startLine >= 1`/`rule_name` 合規、`SecretValidator` 串接與跨供應商隔離、`PluginLoader` 命名空間與 `project_root` 隔離、`HallucinationChecker` 實例 Opener 與 `upload_time: None` 防護、`GitDiffScanner`/`AIMarker` 子目錄劫持阻斷與 `timeout=15`、`Scanner` `config` 注入與完整行 `ghostcheck-ignore`、`MCPAuditor`/`EnvScanner`/`PrivilegeAuditor`/`RagMemoryAuditor`/`IaCScanner`/`ContextAuditor` 高衝擊誤報與死碼修復，516 tests 100% 通過)；其餘第二波項目已登錄至 Epic 11 (v1.3.4)。 |
 | 2026-12-13 | 完成 v1.3.4 第二波審計修復 (E11-F1 `SilentInstaller` 10 行鄰近 HITL/長旗標防誤報/精確動作切片/AST 循環與深度上限、E11-F2 `CIAuditor`/`IaCScanner`/`FirebaseRulesAuditor`/`DockerRiskChecker` O(N) 線性區塊與語句重寫、E11-F4 `MultimodalPolyglotScanner` `child.tail`/`<tspan>` 拆字與 `tag_counts` 攤銷 O(N) fallback 堆疊及 `DataExfiltrationDetector` 字串字面量/URL 主機 SSRF/JS `writeFile` 大小寫修復，623 tests 100% 通過)；其餘 E11-F3/F5/F6 順延至 v1.3.5。 |
 | 2026-12-24 | 完成 v1.3.5 全專案深度審查修復與 Epic 11 結案 (完成 E11-F3/F5/F6：`AISupplyChainScanner` 多行 JSON/Dockerfile/網域繞過、`EnvEgressGuard` Dockerfile 串接與 Compose 服務級隔離、`GhostCheckConfig` `enabled_checks` 覆寫與 `[tool.ghostcheck]` `timeout` 驗證、`AIMarker` repo-level 隔離與去重、CLI `baseline create` 防自清/不存在路徑/裸 `baseline`/大小寫/Reporter 全面修復；並同步根治 `SeverityEngine` 快取遮罩熵降級、`ContextAuditor` `.rules` 繞過、`EnvScanner` `.gitignore`、`IaC`/`CI` 明文外洩、`ShadowAIDetector` 反轉 allowlist 與 `localhost` 誤報、`SecretValidator` 跨供應商隔離、OWASP `LLM09`/密鑰/權限映射、`MultimodalPolyglotScanner` 偽造尾端繞過與 SVG fallback 加速、以及 `ContextInflation`/`DataExfil`/`SilentInstaller`/`MCP`/`Privilege`/`Firebase`/`AgentRules`/`KillSwitch`/`Hallucination`/`Vuln`/`GitDiff` 等高衝擊安全修復)；並將跨架構重構與次要檢查器改善正式登錄至 Epic 12 (`E12-F1`~`E12-F5`)。 |
+| 2027-01-02 | 完成 v1.4.0 下載即用極速體驗、引擎架構加速與 Epic 12 全面精準度強化 (完成 E12-F1~E12-F5：新增 `ghostcheck demo`、`--no-cache`、0 檔掃描警示與明確 `PASS`/`FAIL` Verdict、`src/ghostcheck/utils.py` 預讀內容傳遞與 O(log L) `LineIndex`、Per-Project LRU 快取、靜態 `plugin_name` 註冊、`esprima`/`requests` PEP 562 延遲載入、跨檢查器密鑰/熵去重、15+ 核心與 AI 檢查器真實專案誤報大掃除及 Windows/Python 3.14 CI 矩陣，703 tests 100% 通過)。 |

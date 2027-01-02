@@ -4,10 +4,10 @@
 
 **為 AI 寫 code 時代量身打造的超輕量、極簡依賴、極速安全防禦小工具。**
 
-[![Version](https://img.shields.io/badge/version-1.3.5-blue.svg?style=flat-square)](https://github.com/KbWen/security-tools)
+[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg?style=flat-square)](https://github.com/KbWen/security-tools)
 [![Python](https://img.shields.io/badge/python-3.9+-yellow.svg?style=flat-square)](https://www.python.org/)
 [![授權: MIT](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
-[![測試狀態](https://img.shields.io/badge/tests-670%20passed-brightgreen.svg?style=flat-square)](https://github.com/KbWen/security-tools/actions/workflows/ci.yml)
+[![測試狀態](https://img.shields.io/badge/tests-703%20passed-brightgreen.svg?style=flat-square)](https://github.com/KbWen/security-tools/actions/workflows/ci.yml)
 
 *在 AI Agent 產出的程式碼送進 CI/CD 被主管電爆之前，幫你精準抓出高風險漏洞、惡意指令與 AI 瞎掰的「幻覺」套件，再也不怕寫 code 寫到裸奔！*
 
@@ -41,6 +41,12 @@ GhostCheck 透過在專案中設定一道硬派的安全邊界，讓 AI Agent �
 ---
 
 ## ✨ 核心功能與改版亮點
+
+### 🚀 v1.4.0: 下載即用極速體驗、引擎架構加速與 Epic 12 精準度大進化
+*   **下載後零門檻上手 (`ghostcheck demo` 與明確判定 Verdict)：** 新增內建離線 `ghostcheck demo` 指令，安裝後不到 1 秒即可體驗真實 AI 安全威脅檢出；新增 `--no-cache` 強制全新掃描、精煉 `prog="ghostcheck"` `--help` 快速上手範例、在終端報告清楚呈現掃描檔案數、耗時、模式與明確 `PASS`/`FAIL` 判定結果，並在所有目標皆被 `.ghostcheckignore` 忽略導致掃描 0 檔時明確警示（杜絕誤判「專案安全」）。
+*   **掃描引擎加速與架構升級 (E12-F1 / E12-F2)：** 導入執行緒本地預讀內容傳遞（`src/ghostcheck/utils.py`）消除 30+ 檢查器重複讀檔並貫徹 AC-S8 單行 10,000 字元防禦；以 O(log L) `LineIndex` 取代 O(N×M) 行號計數迴圈；為 `esprima`/`requests` 實作 PEP 562 延遲載入、靜態 `plugin_name` 註冊（消除探索期實例化副作用）、跨專案隔離之 LRU 上限快取（`~/.ghostcheck/cache/projects/<hash>.json`）以及支援抽象類別跳過與單檔多插件的 `PluginLoader`。
+*   **真實專案高精準度大掃除 (E12-F3 / E12-F4)：** 根治真實專案常見誤報與漏報——`MultimodalPolyglotScanner`（錨定 `opacity="0.5"`/`font-size="0.875rem"`、BOM 剝除、>2MB 尾端多態與 UTF-16 EXIF）、`DataExfiltrationDetector`（修復 `@functools.lru_cache` 與 `box-shadow.css` 誤報）、`LogicAuditor`（消除 `localStorage.getItem("profile")`、`is_production`、`email.includes("@")` 誤報）、`ShadowAIDetector`（修正 `google.cloud`、`localhost:3000/v1` 與 JSONC `extensions.json`）、`PromptTemplateScanner`（排除 `{"role": "assistant"}` JSON 與防禦性越獄語句）、`DockerRiskChecker`（多階段建置最終 `USER` 與 `compose.yml`）、`MobileConfigAuditor`（XML 註解剝除）、`TamperAuditor`（壓縮檔/文件豁免與 `\brem\b`）、`EntropyScanner`（跳過 `go.sum` 與精確 `endswith`）、`RagMemoryAuditor`（限定 `chromadb.HttpClient` 與 >10KB `.jsonl` 分段掃描）、`HallucinationChecker`（接通 Rust `Cargo.toml` 與精確行號）、`VulnScanner`（動態 OSV CVSS 嚴重度與 `package.json` 真實行號）、`KillSwitchAuditor`（串流哨兵 `break` 與 JS 非 LLM `.invoke`）、`LethalTrifectaDetector`（非 AI 檔案過濾 INFO 噪音）、`AgencyAuditor`（允許 CI Workflow `sudo`），以及特定密鑰與高熵值去重。
+*   **跨平台 CI 測試矩陣 (E12-F5)：** GitHub Actions CI 擴充至同時驗證 Linux 與 Windows (`windows-latest`) 及 Python 3.14。
 
 ### 🛡️ v1.3.5: Epic 11 全數結案與全專案安全／核心深度審查修復
 *   **AI 供應鏈與容器出站精準化 (E11-F3)：** 修復 `AISupplyChainScanner` 多行 JSON／內聯 `npx` 偵測、消除 `Dockerfile` `FROM org/image` 誤報與 `github.com.evil.com` 網域繞過；接通 `EnvEgressGuard` Dockerfile 分支、改為 Compose 服務級網路隔離，並修復 Python `env={"PATH": os.environ[...]}` 安全白名單誤報與 2-hop alias 追蹤。
@@ -159,7 +165,8 @@ GhostCheck 提供針對特定風險向量的專屬指令：
 
 | 安全能力 | 執行指令 | 掃描目標 | 詳細說明 |
 | :--- | :--- | :--- | :--- |
-| **完整安全掃描** | `ghostcheck scan` | 整個工作區 / Git 變更 | 掃描金鑰、IaC 錯誤配置、MCP 設定以及 Agent 規則安全性。 |
+| **一鍵離線示範** | `ghostcheck demo` | 內建漏洞示範範例 | 安裝後免設定、不到 1 秒離線檢視真實 AI 安全威脅檢出效果。 |
+| **完整安全掃描** | `ghostcheck scan` | 整個工作區 / Git 變更 | 掃描金鑰、IaC 錯誤配置、MCP 設定以及 Agent 規則安全性（支援 `--no-cache`）。 |
 | **專案規則初始化** | `ghostcheck init` | `.ghostcheckignore`, `ghostcheck.toml` | 自動偵測框架 Preset 並生成設定檔、Git Hooks (`--hook`) 或 CI 範本 (`--ci`)。 |
 | **檢查模組清單** | `ghostcheck list-checks` | 內建 29 項檢查器註冊表 | 列出所有支援的 29 大安全檢查模組與說明。 |
 | **本地誘捕部署** | `ghostcheck honeypot` | `.env.canary`, `aws_credentials.canary` | 一鍵部署或清理 (`--clean`) 誘捕憑證檔，偵測異常 Agent 讀取行為。 |
@@ -171,10 +178,24 @@ GhostCheck 提供針對特定風險向量的專屬指令：
 
 ## 🛠️ 安裝與設定說明
 
-### 📦 選項 A: 透過 GitHub 安裝 (標準安裝)
-推薦給大多數使用者，可獲取最新穩定版本：
+### ⚡ 選項 0: 免安裝一鍵即用 (推薦使用 `uvx`)
+不需全域安裝，立即在終端機體驗或直接掃描專案：
 ```bash
-pip install git+https://github.com/KbWen/security-tools.git@v1.3.5
+# 1. 免設定、不到 1 秒離線體驗 GhostCheck 掃描效果
+uvx --from git+https://github.com/KbWen/security-tools.git@v1.4.0 ghostcheck demo
+
+# 2. 立即掃描目前專案
+uvx --from git+https://github.com/KbWen/security-tools.git@v1.4.0 ghostcheck scan .
+```
+
+### 📦 選項 A: 透過 GitHub 安裝 (標準安裝 — `pipx` 或 `pip`)
+推薦給長期使用的開發者，安裝最新穩定版本：
+```bash
+# 使用 pipx 獨立環境安裝 CLI（或 uv tool install）
+pipx install git+https://github.com/KbWen/security-tools.git@v1.4.0
+
+# 或使用標準 pip 安裝
+pip install git+https://github.com/KbWen/security-tools.git@v1.4.0
 ```
 
 ### 🔨 選項 B: 從原始碼安裝
@@ -211,20 +232,29 @@ pip install -e .
 
 ## 🚀 快速上手步驟
 
-### 1. 初始化專案安全規則
-依照當前專案類型**自動偵測並建議 Preset**，產生相對應的 `.ghostcheckignore` 與 `ghostcheck.toml` 設定檔：
+### 1. 一鍵體驗離線示範（選用）
+立即驗證安裝是否成功，並查看 GhostCheck 如何檢出 AI 安全風險：
 ```bash
-ghostcheck init
+ghostcheck demo
 ```
 
-### 2. 執行即時掃描
+### 2. 初始化專案安全規則
+依照當前專案類型**自動偵測並建議 Preset**，產生 `.ghostcheckignore` 與 `ghostcheck.toml`（加上 `--hook` 可同步安裝 Git pre-commit 保護鉤子）：
+```bash
+ghostcheck init --hook
+```
+
+### 3. 執行即時掃描
 立即掃描工作區以識別漏洞：
 ```bash
-# 掃描整個專案的所有風險項目
+# 掃描整個專案的所有風險項目（清楚顯示安全等級、掃描檔案數與 PASS/FAIL 判定）
 ghostcheck scan .
 
 # 僅掃描即將 Commit 的檔案 (極速 pre-commit 模式)
 ghostcheck scan --staged
+
+# 略過快取執行完整全新掃描
+ghostcheck scan . --no-cache
 
 # 極簡單行輸出模式 (適合 IDE 與 CI 簡報)
 ghostcheck scan . --compact
@@ -237,7 +267,7 @@ ghostcheck scan . -q
 
 ## 🧪 執行測試與驗證
 
-透過執行 623 個單元與整合測試，驗證安裝是否完整以及核心掃描器運作是否正常。
+透過執行 703 個單元與整合測試，驗證安裝是否完整以及核心掃描器運作是否正常。
 
 ### 使用 Pytest
 在虛擬環境啟用狀態下，執行以下指令：
@@ -252,7 +282,7 @@ make test
 
 預期將看到所有測試通過的輸出：
 ```text
-============================= 623 passed in 38.42s =============================
+============================= 703 passed in 38.00s =============================
 ```
 
 ---

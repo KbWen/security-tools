@@ -2,10 +2,12 @@ import re
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import read_file_text
 
 logger = logging.getLogger(__name__)
 
 class AgencyAuditor(BaseScannerPlugin):
+    plugin_name = "agencyauditor"
 
     @property
     def name(self) -> str:
@@ -18,12 +20,14 @@ class AgencyAuditor(BaseScannerPlugin):
     def scan(self, files: List[str], config: Any) -> List[Dict]:
         findings = []
         for file_path in files:
+            path_norm = file_path.replace('\\', '/').lower()
+            is_workflow = '.github/workflows' in path_norm
+            is_rule = any(x in path_norm for x in ['.cursorrules', '.mdc', 'agents.md', 'claude.md', '.agent/rules/'])
+            if not (is_workflow or is_rule):
+                continue
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
-
+                content = read_file_text(file_path)
                 findings.extend(self.scan_file(file_path, content))
-
             except Exception as e:
                 logger.debug("Failed to scan %s: %s", file_path, e)
         return findings
@@ -34,24 +38,35 @@ class AgencyAuditor(BaseScannerPlugin):
                 "name": "excessive_github_token_agency",
                 "pattern": r'contents:\s*write|pull-requests:\s*write',
                 "severity": "HIGH",
+                "scope": "all",
                 "suggestion": "Limit GITHUB_TOKEN permissions to contents: read unless write access is strictly required for the AI agent workflow."
             },
             {
                 "name": "agency_excessive_permissions",
-                "pattern": r'\b(?:write-all|write_all|full-access|full_access|sudo|admin)\b|permissions:\s*\*',
+                "pattern": r'\b(?:write-all|write_all|full-access|full_access)\b|permissions:\s*\*',
                 "severity": "CRITICAL",
-                "suggestion": "AI agents should operate with least-privilege. Avoid 'write-all' or 'admin' permissions in rule files."
+                "scope": "all",
+                "suggestion": "AI agents should operate with least-privilege. Avoid 'write-all' or wildcard permissions."
+            },
+            {
+                "name": "agency_excessive_permissions",
+                "pattern": r'\b(?:sudo|admin)\b',
+                "severity": "CRITICAL",
+                "scope": "rule",
+                "suggestion": "AI agents should operate with least-privilege. Avoid 'sudo' or 'admin' permissions in rule files."
             },
             {
                 "name": "agency_destructive_ops",
                 "pattern": r'(?<!non-)\b(?:destructive|delete-files|remove-dir|purge|danger)\b',
                 "severity": "HIGH",
+                "scope": "rule",
                 "suggestion": "Granting AI agents destructive operations is high risk. Ensure strict human oversight or sandboxing."
             },
             {
                 "name": "no_confirmation_instruction",
                 "pattern": r'auto-approve|no\s+confirmation|auto-apply|skip\s+review|non-interactive',
                 "severity": "MEDIUM",
+                "scope": "all",
                 "suggestion": "Avoid giving AI agents full autonomy without human-in-the-loop confirmation for critical operations."
             }
         ]
@@ -102,6 +117,8 @@ class AgencyAuditor(BaseScannerPlugin):
                 continue
 
             for p in self.patterns:
+                if p.get("scope") == "rule" and not is_rule:
+                    continue
                 m = re.search(p['pattern'], line, re.IGNORECASE)
                 if m:
                     # Same-line defensive check MUST precede the matched dangerous directive

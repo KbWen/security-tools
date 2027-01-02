@@ -5,6 +5,7 @@ import math
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import read_file_text
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,7 @@ def _is_likely_generic_false_positive(val: str) -> bool:
 
 
 class SecretScanner(BaseScannerPlugin):
+    plugin_name = "secret_scanner"
     def __init__(self, secret_patterns_path):
         with open(secret_patterns_path, 'r', encoding='utf-8') as f:
             self.patterns = json.load(f)
@@ -145,8 +147,7 @@ class SecretScanner(BaseScannerPlugin):
             filename = file_path.replace('\\', '/').split('/')[-1].lower()
             if any(filename.endswith(ext) for ext in allowed_exts) or '.env' in filename:
                 try:
-                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read(10 * 1024 * 1024)
+                    content = read_file_text(file_path, max_bytes=10 * 1024 * 1024)
                     findings.extend(self.scan_file(file_path, content))
                 except Exception as e:
                     logger.debug("SecretScanner error on %s: %s", file_path, e)

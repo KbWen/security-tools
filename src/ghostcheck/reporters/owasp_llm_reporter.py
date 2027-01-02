@@ -2,6 +2,7 @@ import shutil
 from ..interfaces import BaseReporterPlugin
 
 class OWASPLLMReporter(BaseReporterPlugin):
+    plugin_name = "owasp-llm"
     @property
     def name(self) -> str:
         return "owasp-llm"

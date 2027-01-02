@@ -6,6 +6,7 @@ import logging
 import xml.etree.ElementTree as ET
 from typing import List, Dict, Any, Optional
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex
 
 logger = logging.getLogger(__name__)
 
@@ -29,11 +30,11 @@ INJECTION_PATTERNS = [
 ZERO_WIDTH_RE = re.compile(r'[\u200b-\u200f\u202a-\u202e\ufeff]')
 AGENT_KEYWORD_RE = re.compile(r'(?i)\b(?:ignore|execute|system|override)\b')
 
-# SVG hidden text attributes & styles
+# SVG hidden text attributes & styles (anchored zero values so opacity="0.5" or font-size="0.875rem" do NOT match)
 SVG_HIDDEN_ATTR_RE = re.compile(
     r'(?:'
-    r'font-size\s*[:=]\s*["\']?0(?:px|pt|em|rem|%)?["\']?|'
-    r'(?:fill-)?opacity\s*[:=]\s*["\']?0(?:\.0+)?["\']?|'
+    r'font-size\s*[:=]\s*["\']?0(?:\.0+)?(?![0-9.])(?:px|pt|em|rem|%)?["\']?|'
+    r'(?:fill-)?opacity\s*[:=]\s*["\']?0(?:\.0+)?(?![0-9.])["\']?|'
     r'display\s*:\s*none|'
     r'visibility\s*:\s*hidden'
     r')',
@@ -60,6 +61,12 @@ def _detect_prompt_injection(text: str) -> Optional[str]:
     """
     if not text:
         return None
+
+    # Strip leading UTF-8 BOM at index 0 so normal BOM-prefixed files do not false-positive
+    if text.startswith('\ufeff'):
+        text = text[1:]
+        if not text:
+            return None
 
     # 1. Direct regex match
     for pat in INJECTION_PATTERNS:
@@ -97,6 +104,7 @@ class MultimodalPolyglotScanner(BaseScannerPlugin):
     Detects polyglot magic-byte file spoofing and hidden prompt injections
     in image/SVG multimodal assets.
     """
+    plugin_name = "multimodal_polyglot_scanner"
 
     supports_binary: bool = True
 
@@ -136,8 +144,13 @@ class MultimodalPolyglotScanner(BaseScannerPlugin):
         findings: List[Dict[str, Any]] = []
 
         try:
+            file_size = os.path.getsize(file_path)
             with open(file_path, 'rb') as f:
                 data = f.read(2 * 1024 * 1024)
+                tail_data = b""
+                if file_size > 2 * 1024 * 1024:
+                    f.seek(max(0, file_size - 65536))
+                    tail_data = f.read(65536)
         except OSError as e:
             logger.debug("Failed opening binary file %s: %s", file_path, e)
             return findings
@@ -235,6 +248,19 @@ class MultimodalPolyglotScanner(BaseScannerPlugin):
                         iend_pos = data.find(b'IEND', 8)
                         trailing = data[iend_pos + 8:] if (iend_pos != -1 and iend_pos + 8 <= len(data)) else b''
 
+                if not found_structural_iend and tail_data:
+                    iend_needle = b'IEND\xaeB`\x82'
+                    t_idx = tail_data.find(iend_needle)
+                    if t_idx != -1:
+                        trailing = tail_data[t_idx + len(iend_needle):]
+                    else:
+                        t_pos = tail_data.find(b'IEND')
+                        if t_pos != -1 and t_pos + 8 <= len(tail_data):
+                            trailing = tail_data[t_pos + 8:]
+                        elif b'PK\x05\x06' in tail_data:
+                            # Catch >64 KB appended ZIP polyglots via ZIP End-Of-Central-Directory
+                            trailing = b'PK\x03\x04' + tail_data[tail_data.rfind(b'PK\x05\x06'):]
+
                 if any(sig in trailing for sig in polyglot_trailer_sigs):
                     findings.append({
                         "file": file_path,
@@ -273,9 +299,16 @@ class MultimodalPolyglotScanner(BaseScannerPlugin):
 
                 search_from = sos_pos if sos_pos != -1 else 2
                 eoi_pos = data.find(b'\xff\xd9', search_from)
+                trailing = b""
                 if eoi_pos != -1:
                     trailing = data[eoi_pos + 2:]
-                    if any(sig in trailing for sig in polyglot_trailer_sigs):
+                elif tail_data:
+                    t_eoi = tail_data.find(b'\xff\xd9')
+                    if t_eoi != -1:
+                        trailing = tail_data[t_eoi + 2:]
+                    elif b'PK\x05\x06' in tail_data:
+                        trailing = b'PK\x03\x04' + tail_data[tail_data.rfind(b'PK\x05\x06'):]
+                if trailing and any(sig in trailing for sig in polyglot_trailer_sigs):
                         findings.append({
                             "file": file_path,
                             "line": 1,
@@ -435,20 +468,30 @@ class MultimodalPolyglotScanner(BaseScannerPlugin):
             seg_data = data[pos+2 : pos+seg_len]
             pos += seg_len
 
-            # Check COM (0xFE) and APP1 (0xE1) segments
+            # Check COM (0xFE) and APP1 (0xE1) segments (including UTF-16LE/BE EXIF strings)
             if marker in (0xFE, 0xE1):
-                text = seg_data.decode('utf-8', errors='ignore')
-                match_snip = _detect_prompt_injection(text)
-                if match_snip:
-                    marker_name = "COM" if marker == 0xFE else "APP1"
-                    findings.append({
-                        "file": file_path,
-                        "line": 1,
-                        "name": "multimodal_metadata_injection",
-                        "severity": "CRITICAL",
-                        "message": f"Detected prompt injection inside JPEG {marker_name} segment: {match_snip}",
-                        "context": text.strip()[:120],
-                    })
+                candidates = [seg_data.decode('utf-8', errors='ignore')]
+                if b'\x00' in seg_data:
+                    for enc in ('utf-16-le', 'utf-16-be'):
+                        try:
+                            candidates.append(seg_data.decode(enc, errors='ignore'))
+                            if len(seg_data) > 1:
+                                candidates.append(seg_data[1:].decode(enc, errors='ignore'))
+                        except Exception as e:
+                            logger.debug("JPEG %s decode failed on %s: %s", enc, file_path, e)
+                for text in candidates:
+                    match_snip = _detect_prompt_injection(text)
+                    if match_snip:
+                        marker_name = "COM" if marker == 0xFE else "APP1"
+                        findings.append({
+                            "file": file_path,
+                            "line": 1,
+                            "name": "multimodal_metadata_injection",
+                            "severity": "CRITICAL",
+                            "message": f"Detected prompt injection inside JPEG {marker_name} segment: {match_snip}",
+                            "context": text.strip()[:120],
+                        })
+                        break
 
         return findings
 
@@ -469,6 +512,7 @@ class MultimodalPolyglotScanner(BaseScannerPlugin):
             return findings
 
         # 1. Linear O(N) scan for XML comments <!-- ... -->
+        line_index = LineIndex(content)
         comment_idx = 0
         content_len = len(content)
         while comment_idx < content_len:
@@ -483,7 +527,7 @@ class MultimodalPolyglotScanner(BaseScannerPlugin):
             if SVG_IGNORE_DIRECTIVE not in comment_body:
                 snip = _detect_prompt_injection(comment_body)
                 if snip:
-                    line_no = content[:start].count('\n') + 1
+                    line_no = line_index.line_of(start)
                     findings.append({
                         "file": file_path,
                         "line": line_no,

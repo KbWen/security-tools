@@ -1,12 +1,16 @@
 import ast
+import os
 import re
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import read_file_text
+from .secrets import _get_secret_value_part, _is_placeholder_value, _is_likely_generic_false_positive
 
 logger = logging.getLogger(__name__)
 
 class AstSecretChecker(BaseScannerPlugin):
+    plugin_name = "astsecretchecker"
 
     @property
     def name(self) -> str:
@@ -17,7 +21,6 @@ class AstSecretChecker(BaseScannerPlugin):
         return "Scanner plugin for AstSecretChecker"
 
     def scan(self, files: List[str], config: Any) -> List[Dict]:
-        import os
         findings = []
         for file_path in files:
             if not file_path or not isinstance(file_path, str):
@@ -26,11 +29,8 @@ class AstSecretChecker(BaseScannerPlugin):
             if ext not in ('.py', '.pyw', '.pyi'):
                 continue
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read(10 * 1024 * 1024)
-
+                content = read_file_text(file_path, max_bytes=10 * 1024 * 1024)
                 findings.extend(self.scan_file(file_path, content))
-
             except Exception as e:
                 logger.debug("Failed to scan %s: %s", file_path, e)
         return findings
@@ -43,6 +43,12 @@ class AstSecretChecker(BaseScannerPlugin):
 
     def __init__(self, patterns):
         self.patterns = patterns
+        self._compiled_patterns = []
+        for p in (patterns or []):
+            try:
+                self._compiled_patterns.append((p, re.compile(p['pattern'])))
+            except re.error as e:
+                logger.debug("Failed compiling AST secret pattern %s: %s", p.get('name'), e)
 
     def scan_file(self, file_path, content):
         findings = []
@@ -143,10 +149,11 @@ class AstSecretChecker(BaseScannerPlugin):
         return "", []
 
     def _check_string(self, value, line_no, file_path, findings, is_concat=False):
-        from .secrets import _get_secret_value_part, _is_placeholder_value, _is_likely_generic_false_positive
-        for p in self.patterns:
+        if not value or len(value) < 8:
+            return
+        for p, compiled in self._compiled_patterns:
             try:
-                match = re.search(p['pattern'], value)
+                match = compiled.search(value)
                 if match:
                     val = match.group(0)
                     secret_val = _get_secret_value_part(val)

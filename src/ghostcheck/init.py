@@ -105,6 +105,7 @@ project_type = "{project_type}"
 
         print(f"  - Config generated: {config_path}")
         print(f"  - Ignore file generated: {ignore_path}")
+        print("  - Next steps: run 'ghostcheck scan .' or 'ghostcheck init --hook'")
 
         return True, f"GhostCheck initialized for {project_type} project"
 

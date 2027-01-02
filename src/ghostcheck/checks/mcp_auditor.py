@@ -5,10 +5,12 @@ import os
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import read_file_text
 
 logger = logging.getLogger(__name__)
 
 class MCPAuditor(BaseScannerPlugin):
+    plugin_name = "mcpauditor"
 
     @property
     def name(self) -> str:
@@ -21,12 +23,16 @@ class MCPAuditor(BaseScannerPlugin):
     def scan(self, files: List[str], config: Any) -> List[Dict]:
         findings = []
         for file_path in files:
+            path_lower = file_path.replace('\\', '/').lower()
+            fname = os.path.basename(path_lower)
+            if not (
+                fname.endswith(('.json', '.py', '.js', '.ts', '.jsx', '.tsx'))
+                or 'mcp' in fname
+            ):
+                continue
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
-
+                content = read_file_text(file_path)
                 findings.extend(self.scan_file(file_path, content))
-
             except Exception as e:
                 logger.debug("MCPAuditor error on %s: %s", file_path, e)
         return findings

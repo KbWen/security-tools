@@ -2,6 +2,7 @@ import json
 from ..interfaces import BaseReporterPlugin
 
 class JsonReporter(BaseReporterPlugin):
+    plugin_name = "json"
     @property
     def name(self) -> str:
         return "json"

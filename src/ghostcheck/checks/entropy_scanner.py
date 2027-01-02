@@ -4,8 +4,19 @@ import os
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, read_file_text
 
 logger = logging.getLogger(__name__)
+
+_ENTROPY_SKIP_EXTS = (
+    ".lock", ".lockb", ".map", ".min.js", ".min.css", ".bin", ".exe", ".iso",
+    ".svg", ".snap", ".ipynb", ".woff", ".woff2", ".ttf",
+)
+_ENTROPY_SKIP_NAMES = frozenset({
+    "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "uv.lock",
+    "poetry.lock", "cargo.lock", "go.sum", "npm-shrinkwrap.json",
+})
+_DATA_URI_RE = re.compile(r'data:[a-z0-9.+-]+/[a-z0-9.+-]+(?:;[a-z0-9=._-]+)*;base64,', re.IGNORECASE)
 
 def _is_kebab_case_false_positive(token: str) -> bool:
     if '-' not in token:
@@ -41,16 +52,20 @@ def _is_kebab_case_false_positive(token: str) -> bool:
     return True
 
 def _is_path_or_uri_false_positive(token: str, line_str: str) -> bool:
-    # 1. Subresource Integrity (SRI) hashes
+    # 1. Subresource Integrity (SRI) hashes & Go sum hashes
     if token.startswith(('sha256-', 'sha384-', 'sha512-')):
+        return True
+    if line_str.lstrip().startswith('h1:') or f'h1:{token}' in line_str:
         return True
     line_lower = line_str.lower()
     if 'integrity=' in line_lower and ('sha256-' in line_str or 'sha384-' in line_str or 'sha512-' in line_str):
         return True
 
-    # 2. Data URIs
-    if ';base64,' in line_lower or 'data:image/' in line_lower or 'data:font/' in line_lower or 'data:application/' in line_lower:
-        return True
+    # 2. Data URIs (scoped to genuine data:<mime>;base64, URIs containing this token)
+    for m in _DATA_URI_RE.finditer(line_str):
+        after = line_str[m.end():]
+        if after.startswith(token) or token in after[:len(token) + 64]:
+            return True
 
     # 3. URL/file paths containing 2 or more slashes
     if token.count('/') >= 2:
@@ -68,6 +83,7 @@ def _is_path_or_uri_false_positive(token: str, line_str: str) -> bool:
     return False
 
 class EntropyScanner(BaseScannerPlugin):
+    plugin_name = "entropyscanner"
 
     @property
     def name(self) -> str:
@@ -81,17 +97,12 @@ class EntropyScanner(BaseScannerPlugin):
         findings = []
         for file_path in files:
             filename = os.path.basename(file_path).lower()
-            # AC-S7: Skip binary files, lock-files, and massive build data for entropy
-            if any(ext in filename for ext in [".lock", ".map", ".min.js", ".bin", ".exe", ".iso"]):
-                continue
-            if filename in ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"]:
+            # AC-S7: Skip binary files, lock-files, and massive build data for entropy (exact endswith)
+            if filename in _ENTROPY_SKIP_NAMES or any(filename.endswith(ext) for ext in _ENTROPY_SKIP_EXTS):
                 continue
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
-
+                content = read_file_text(file_path)
                 findings.extend(self.scan_content(file_path, content))
-
             except Exception as e:
                 logger.debug("Failed to scan %s: %s", file_path, e)
         return findings
@@ -115,20 +126,17 @@ class EntropyScanner(BaseScannerPlugin):
 
     def scan_content(self, file_path, content):
         findings = []
-        import os
         filename = os.path.basename(file_path).lower()
 
         # AC-S7: Skip binary files, lock-files, and massive build data for entropy
-        if any(ext in filename for ext in [".lock", ".map", ".min.js", ".bin", ".exe", ".iso"]):
-            return []
-        if filename in ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"]:
+        if filename in _ENTROPY_SKIP_NAMES or any(filename.endswith(ext) for ext in _ENTROPY_SKIP_EXTS):
             return []
 
         # Look for potential secret strings: 16-128 chars of non-whitespace
-        # Exclude common stuff like URI fragments or long class names
         potential_secrets = re.finditer(r'([a-zA-Z0-9+/=_-]{' + str(self.min_length) + r',128})', content)
-        
-        lines = content.splitlines()
+        line_index = LineIndex(content)
+        is_doc = any(filename.endswith(ext) for ext in ('.md', '.mdc', '.txt', '.rst'))
+        effective_threshold = self.threshold + (0.5 if is_doc else 0.0)
         for match in potential_secrets:
             token = match.group(1)
             
@@ -148,24 +156,15 @@ class EntropyScanner(BaseScannerPlugin):
                 continue
                 
             entropy = self.calculate_entropy(token)
-            
-            # Context Intelligence: Markdown/Text docs have higher natural entropy variance
-            # due to URLs, code blocks, or markdown links. Raise threshold.
-            effective_threshold = self.threshold
-            if any(ext in filename for ext in ['.md', '.mdc', '.txt', '.rst']):
-                effective_threshold += 0.5
-                
             if entropy > effective_threshold:
-                # Find line number
-                start_offset = match.start()
-                line_idx = content.count('\n', 0, start_offset)
+                line_num = line_index.line_of(start_offset)
                 
                 # Mask token for safe reporting in context
                 masked_token = token[:4] + "*" * (len(token) - 8) + token[-4:] if len(token) > 8 else "****"
                 
                 findings.append({
                     "file": file_path,
-                    "line": line_idx + 1,
+                    "line": line_num,
                     "name": "high_entropy_secret",
                     "severity": "MEDIUM",
                     "entropy": round(entropy, 2),

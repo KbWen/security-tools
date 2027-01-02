@@ -4,6 +4,7 @@ import re
 import logging
 from typing import List, Dict, Any, Optional, Tuple
 from ..interfaces import BaseScannerPlugin
+from ..utils import read_file_text
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +125,7 @@ def _is_unpinned_install(matched_installer: str, after_action: str) -> bool:
 
 
 class SilentInstaller(BaseScannerPlugin):
+    plugin_name = "silent_package_install_rules_detector"
 
     @property
     def name(self) -> str:
@@ -153,8 +155,7 @@ class SilentInstaller(BaseScannerPlugin):
                 continue
                 
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
+                content = read_file_text(file_path)
                 
                 # Fast pre-filtering to optimize CPU
                 content_lower = content.lower()

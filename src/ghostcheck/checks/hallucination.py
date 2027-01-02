@@ -11,10 +11,12 @@ import threading
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import read_file_text
 
 logger = logging.getLogger(__name__)
 
 class HallucinationChecker(BaseScannerPlugin):
+    plugin_name = "hallucinationchecker"
 
     @property
     def name(self) -> str:
@@ -27,6 +29,16 @@ class HallucinationChecker(BaseScannerPlugin):
     def _find_pkg_line(self, content: str, pkg_name: str) -> int:
         if not content or not pkg_name:
             return 1
+        escaped = re.escape(pkg_name)
+        json_key_re = re.compile(rf'"{escaped}"\s*:')
+        req_re = re.compile(rf'^{escaped}(?:\[|[=<>!~;\s]|$)', re.IGNORECASE)
+        toml_re = re.compile(rf'^{escaped}\s*=')
+        for idx, line in enumerate(content.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            if json_key_re.search(stripped) or req_re.match(stripped) or toml_re.match(stripped):
+                return idx
         for idx, line in enumerate(content.splitlines(), 1):
             stripped = line.strip()
             if not stripped or stripped.startswith('#'):
@@ -38,16 +50,18 @@ class HallucinationChecker(BaseScannerPlugin):
     def scan(self, files: List[str], config: Any) -> List[Dict]:
         findings = []
         for file_path in files:
+            filename = os.path.basename(file_path).lower()
+            if filename not in ('requirements.txt', 'package.json', 'cargo.toml'):
+                continue
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
-
-                filename = file_path.replace('\\', '/').split('/')[-1]
+                content = read_file_text(file_path)
                 file_findings = []
                 if filename == 'requirements.txt':
                     file_findings = self.check_requirements(content)
                 elif filename == 'package.json':
                     file_findings = self.check_package_json(content)
+                elif filename == 'cargo.toml':
+                    file_findings = self.check_cargo_toml(content)
 
                 for fnd in file_findings:
                     if isinstance(fnd, dict):
@@ -71,6 +85,8 @@ class HallucinationChecker(BaseScannerPlugin):
         self.cache_dir = os.path.expanduser("~/.ghostcheck/cache")
         self.cache_file = os.path.join(self.cache_dir, "hallucination_v2.json")
         self._cache_lock = threading.Lock()
+        self._cache_dirty = False
+        self._batch_depth = 0
         self._last_status = None
         self._consecutive_net_failures = 0
         self._load_cache()
@@ -180,19 +196,74 @@ class HallucinationChecker(BaseScannerPlugin):
             "timestamp": datetime.now().isoformat(),
             "data": data
         }
-        self._save_cache_unlocked()
+        if self._batch_depth > 0:
+            self._cache_dirty = True
+        else:
+            self._save_cache_unlocked()
+
+    def _enter_batch(self):
+        with self._cache_lock:
+            self._batch_depth += 1
+
+    def _exit_batch(self):
+        with self._cache_lock:
+            if self._batch_depth > 0:
+                self._batch_depth -= 1
+            if self._batch_depth == 0 and self._cache_dirty:
+                self._save_cache_unlocked()
+                self._cache_dirty = False
 
     def check_requirements(self, file_content):
         findings = []
         packages = self._parse_requirements(file_content)
-        for pkg in packages:
-            result, network_called = self._check_package("PyPI", pkg)
-            if result:
-                findings.append(result)
+        self._enter_batch()
+        try:
+            for pkg in packages:
+                result, network_called = self._check_package("PyPI", pkg)
+                if result:
+                    findings.append(result)
+        finally:
+            self._exit_batch()
+        return findings
+
+    def check_cargo_toml(self, file_content):
+        findings = []
+        crates = []
+        try:
+            try:
+                import tomllib
+            except ImportError:
+                import tomli as tomllib
+            data = tomllib.loads(file_content)
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                sec_dict = data.get(section)
+                if not isinstance(sec_dict, dict):
+                    continue
+                for crate_name, spec in sec_dict.items():
+                    if isinstance(spec, dict):
+                        if any(k in spec for k in ("path", "git", "workspace")):
+                            continue
+                        pkg_name = spec.get("package") or crate_name
+                    else:
+                        pkg_name = crate_name
+                    if pkg_name and pkg_name not in crates:
+                        crates.append(pkg_name)
+        except Exception as e:
+            logger.debug("Failed parsing Cargo.toml in HallucinationChecker: %s", e)
+
+        self._enter_batch()
+        try:
+            for crate in crates:
+                result, _ = self._check_package("crates", crate)
+                if result:
+                    findings.append(result)
+        finally:
+            self._exit_batch()
         return findings
 
     def check_package_json(self, file_content):
         findings = []
+        self._enter_batch()
         try:
             data = json.loads(file_content)
             if not isinstance(data, dict):
@@ -221,6 +292,8 @@ class HallucinationChecker(BaseScannerPlugin):
                     findings.append(result)
         except json.JSONDecodeError as e:
             logger.debug(f"Failed parsing package.json in HallucinationChecker: {e}")
+        finally:
+            self._exit_batch()
         return findings
 
     def _parse_requirements(self, content):

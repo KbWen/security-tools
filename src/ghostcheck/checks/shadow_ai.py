@@ -4,6 +4,7 @@ import json
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, read_file_text, strip_comments_preserving_strings
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,7 @@ DEFAULT_IDE_EXTENSIONS = {
 }
 
 class ShadowAIDetector(BaseScannerPlugin):
+    plugin_name = "shadowaidetector"
 
     @property
     def name(self) -> str:
@@ -44,11 +46,8 @@ class ShadowAIDetector(BaseScannerPlugin):
             if not is_allowed:
                 continue
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
-
+                content = read_file_text(file_path)
                 findings.extend(self.scan_file(file_path, content))
-
             except Exception as e:
                 logger.debug("Failed to scan %s: %s", file_path, e)
         return findings
@@ -74,9 +73,9 @@ class ShadowAIDetector(BaseScannerPlugin):
             r'(https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d+)(?:/[a-zA-Z0-9_.-]+)*)',
             re.IGNORECASE
         )
-        self.local_llm_ports = {"11434", "11435", "1234", "5001", "7860", "8081"}
+        self.local_llm_ports = {"11434", "11435"}
         self.local_llm_context_re = re.compile(
-            r'(?:ollama|vllm|llama|lmstudio|localai|kobold|tgi|openai|llm|base_url|chat/completions|api/generate|api/chat|/v1(?:/|["\'\s]|$))',
+            r'(?:ollama|vllm|llama|lmstudio|localai|kobold|tgi|openai|llm|chat/completions|api/generate|api/chat|/v1/(?:chat|completions|embeddings|models))',
             re.IGNORECASE,
         )
         self.local_env_vars = ['OLLAMA_HOST', 'OLLAMA_BASE_URL', 'LOCAL_LLM_URL', 'LLAMA_API_BASE', 'VLLM_API_KEY', 'OLLAMA_API_BASE']
@@ -85,12 +84,12 @@ class ShadowAIDetector(BaseScannerPlugin):
         sdk_lower = sdk_name.lower()
         is_known_ai = (
             sdk_lower in DEFAULT_AI_SDKS_PYTHON
-            or any(sdk_lower == a or sdk_lower.startswith(a + '.') or a.startswith(sdk_lower + '.') for a in DEFAULT_AI_SDKS_PYTHON)
+            or any(sdk_lower == a or sdk_lower.startswith(a + '.') for a in DEFAULT_AI_SDKS_PYTHON)
         )
-        if sdk_lower in self.allowed_sdks or any(sdk_lower == a or a.startswith(sdk_lower + '.') for a in self.allowed_sdks):
+        if sdk_lower in self.allowed_sdks or any(sdk_lower == a or sdk_lower.startswith(a + '.') for a in self.allowed_sdks):
             return False
         if self.blocked_sdks:
-            return sdk_lower in self.blocked_sdks or any(sdk_lower == b or b.startswith(sdk_lower + '.') for b in self.blocked_sdks)
+            return sdk_lower in self.blocked_sdks or any(sdk_lower == b or sdk_lower.startswith(b + '.') for b in self.blocked_sdks)
         if self.allowed_sdks:
             return is_known_ai
         return False
@@ -152,20 +151,18 @@ class ShadowAIDetector(BaseScannerPlugin):
 
         # 3. Source Code Checks (JavaScript/TypeScript)
         elif any(filename.endswith(ext) for ext in ['.js', '.ts', '.jsx', '.tsx']):
-            # Strip single-line and multi-line comments from JS content, keeping lines intact
-            content_no_single = re.sub(r'//.*', '', content)
-            def replace_multiline(match):
-                return '\n' * match.group(0).count('\n')
-            clean_content = re.sub(r'/\*.*?\*/', replace_multiline, content_no_single, flags=re.DOTALL)
+            # Strip comments without truncating URL strings like https://...
+            clean_content = strip_comments_preserving_strings(content, filepath)
             
-            # Pre-fold string concatenations like 'open' + 'ai' or "lang" + "chain"
-            folded_content = re.sub(r'([\'"`])\s*\+\s*\1', '', clean_content)
-            folded_content = re.sub(r'[\'"`]\s*\+\s*[\'"`]', '', folded_content)
+            # Pre-fold string concatenations like 'open' + 'ai' or "lang" + "chain" (preserve newlines)
+            folded_content = re.sub(r'([\'"`])[ \t]*\+[ \t]*\1', '', clean_content)
+            folded_content = re.sub(r'[\'"`][ \t]*\+[ \t]*[\'"`]', '', folded_content)
+            folded_line_index = LineIndex(folded_content)
             
             for match in self.js_import_pattern.finditer(folded_content):
                 pkg = match.group(1) or match.group(2) or match.group(3)
                 if pkg and self.is_sdk_js_unauthorized(pkg):
-                    line_no = clean_content.count('\n', 0, match.start()) + 1
+                    line_no = folded_line_index.line_of(match.start())
                     findings.append({
                         "name": "unauthorized_ai_sdk_js",
                         "rule_id": "GSA-02",
@@ -314,8 +311,9 @@ class ShadowAIDetector(BaseScannerPlugin):
 
     def _scan_extensions_json(self, filepath, content, lines):
         findings = []
+        jsonc_clean = strip_comments_preserving_strings(content, "extensions.js")
         try:
-            data = json.loads(content)
+            data = json.loads(jsonc_clean)
             recs = data.get("recommendations", [])
             for rec in recs:
                 if self.is_extension_unauthorized(rec):
@@ -329,10 +327,11 @@ class ShadowAIDetector(BaseScannerPlugin):
                         "suggestion": f"Remove the extension or add '{rec}' to allowed_extensions in ghostcheck.toml."
                     })
         except json.JSONDecodeError:
-            # Fallback to line scanning
+            # Fallback to line scanning (respecting blocked_extensions policy)
             for i, line in enumerate(lines):
-                for ext in DEFAULT_IDE_EXTENSIONS:
-                    if ext in line.lower():
+                line_lower = line.lower()
+                for ext in (self.blocked_extensions or DEFAULT_IDE_EXTENSIONS):
+                    if ext in line_lower and self.is_extension_unauthorized(ext):
                         findings.append({
                             "name": "shadow_ai_ide_extension",
                             "rule_id": "GSA-06",
@@ -380,7 +379,7 @@ class ShadowAIDetector(BaseScannerPlugin):
                 # 1. Standard import foo, bar
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        pkg = alias.name.split('.')[0]
+                        pkg = alias.name
                         if pkg and self.is_sdk_python_unauthorized(pkg):
                             findings.append({
                                 "name": "unauthorized_ai_sdk_python",
@@ -391,20 +390,26 @@ class ShadowAIDetector(BaseScannerPlugin):
                                 "message": f"Unauthorized Python AI SDK imported: '{pkg}'.",
                                 "suggestion": f"Avoid using unapproved AI SDKs or add '{pkg}' to allowed_sdks in ghostcheck.toml."
                             })
-                # 2. from foo import bar
+                # 2. from foo import bar (check both module and qualified module.alias)
                 elif isinstance(node, ast.ImportFrom):
                     if node.module:
-                        pkg = node.module.split('.')[0]
-                        if pkg and self.is_sdk_python_unauthorized(pkg):
-                            findings.append({
-                                "name": "unauthorized_ai_sdk_python",
-                                "rule_id": "GSA-01",
-                                "severity": "MEDIUM",
-                                "file": filepath,
-                                "line": line_no,
-                                "message": f"Unauthorized Python AI SDK imported: '{pkg}'.",
-                                "suggestion": f"Avoid using unapproved AI SDKs or add '{pkg}' to allowed_sdks in ghostcheck.toml."
-                            })
+                        candidates = [node.module] + [
+                            f"{node.module}.{alias.name}"
+                            for alias in node.names
+                            if alias.name and alias.name != "*"
+                        ]
+                        for pkg in candidates:
+                            if self.is_sdk_python_unauthorized(pkg):
+                                findings.append({
+                                    "name": "unauthorized_ai_sdk_python",
+                                    "rule_id": "GSA-01",
+                                    "severity": "MEDIUM",
+                                    "file": filepath,
+                                    "line": line_no,
+                                    "message": f"Unauthorized Python AI SDK imported: '{pkg}'.",
+                                    "suggestion": f"Avoid using unapproved AI SDKs or add '{pkg}' to allowed_sdks in ghostcheck.toml."
+                                })
+                                break
                 # 3. Dynamic import: __import__('...'), importlib.import_module('...')
                 elif isinstance(node, ast.Call):
                     func_name = ""
@@ -416,7 +421,7 @@ class ShadowAIDetector(BaseScannerPlugin):
                     if func_name in ("__import__", "import_module", "require") and node.args:
                         folded_str = self._fold_python_ast_string(node.args[0])
                         if folded_str:
-                            pkg = folded_str.split('.')[0]
+                            pkg = folded_str
                             if pkg and self.is_sdk_python_unauthorized(pkg):
                                 findings.append({
                                     "name": "unauthorized_ai_sdk_python",
@@ -438,7 +443,7 @@ class ShadowAIDetector(BaseScannerPlugin):
                     pkgs_str = match.group(1) or match.group(2) or match.group(3)
                     for pkg_raw in pkgs_str.split(','):
                         tokens = pkg_raw.strip().split()
-                        pkg = tokens[0].split('.')[0] if tokens else ""
+                        pkg = tokens[0] if tokens else ""
                         if pkg and self.is_sdk_python_unauthorized(pkg):
                             findings.append({
                                 "name": "unauthorized_ai_sdk_python",

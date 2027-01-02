@@ -150,7 +150,8 @@ def test_ac1_results_cache_never_persists_raw_value_on_disk(monkeypatch, tmp_pat
     findings = scanner.scan(limit_files=[str(target)])
     assert len(findings) >= 1
 
-    cache_file = home_dir / ".ghostcheck" / "cache" / "results_cache.json"
+    from pathlib import Path
+    cache_file = Path(scanner.results_cache_file)
     assert cache_file.exists()
     cache_text = cache_file.read_text(encoding="utf-8")
     assert "_raw_value" not in cache_text

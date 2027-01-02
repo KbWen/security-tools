@@ -2,10 +2,12 @@ import re
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import LineIndex, read_file_text
 
 logger = logging.getLogger(__name__)
 
 class JavaASTScanner(BaseScannerPlugin):
+    plugin_name = "javaastsecretscanner"
 
     @property
     def name(self) -> str:
@@ -21,8 +23,7 @@ class JavaASTScanner(BaseScannerPlugin):
             if not file_path.lower().endswith(('.java', '.kt', '.kts')):
                 continue
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
+                content = read_file_text(file_path)
 
                 findings.extend(self.scan_file(file_path, content))
 
@@ -45,6 +46,7 @@ class JavaASTScanner(BaseScannerPlugin):
         # Matches: String key = "value" or val key = "value" or private final String key = "value" or key: "value"
         assignment_pattern = re.compile(r'(?:(?:private|protected|public|static|final|String|val|var)\s+)*(\w+)\s*[:=]\s*(["\'])([^"\'\r\n]+)\2')
         
+        line_index = LineIndex(content)
         for match in assignment_pattern.finditer(content):
             var_name = match.group(1)
             var_value = match.group(3)
@@ -60,7 +62,7 @@ class JavaASTScanner(BaseScannerPlugin):
                         
                         findings.append({
                             "file": file_path,
-                            "line": content.count('\n', 0, match.start()) + 1,
+                            "line": line_index.line_of(match.start()),
                             "severity": pattern.get('severity', 'HIGH'),
                             "name": f"Java Hardcoded {pattern.get('name', 'Secret')}",
                             "message": f"Potential {pattern.get('name', 'Secret')} found in Java variable '{var_name}'.",
@@ -116,7 +118,7 @@ class JavaASTScanner(BaseScannerPlugin):
             masked = val[:4] + "*" * (len(val) - 8) + val[-4:] if len(val) > 8 else "****"
             findings.append({
                 "file": file_path,
-                "line": content.count('\n', 0, match.start()) + 1,
+                "line": line_index.line_of(match.start()),
                 "severity": "HIGH",
                 "name": "Spring @Value Hardcoded Secret",
                 "message": "Hardcoded value found in @Value annotation.",

@@ -4,11 +4,13 @@ import json
 import logging
 from typing import List, Dict, Any
 from ..interfaces import BaseScannerPlugin
+from ..utils import read_file_text
 from .secrets import _is_placeholder_value
 
 logger = logging.getLogger(__name__)
 
 class PrivilegeAuditor(BaseScannerPlugin):
+    plugin_name = "privilegeauditor"
 
     @property
     def name(self) -> str:
@@ -29,8 +31,7 @@ class PrivilegeAuditor(BaseScannerPlugin):
             if not (is_workflow or is_mcp or is_code):
                 continue
             try:
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
+                content = read_file_text(file_path)
 
                 findings.extend(self.scan_file(file_path, content))
 
